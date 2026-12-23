@@ -1,0 +1,110 @@
+# SPDX-License-Identifier: MIT
+# Makefile.gba -- cross-build the sanoTTS E12-nano runtime as a GBA ROM.
+#
+# Toolchain: stock arm-none-eabi-gcc (Ubuntu gcc-arm-none-eabi), NO devkitARM
+# required -- the port ships its own crt0/linker/register header.
+#
+#   make -f Makefile.gba            -> build/sano_tts.gba  (interactive menu)
+#   make -f Makefile.gba test       -> autotest ROM + headless mGBA run
+#
+# The E12-nano model header is compiled in via -I (single-lineage binary,
+# same rule as the vendored mcu/Makefile NANO_MODEL stamp).
+
+CROSS  ?= arm-none-eabi-
+CC      = $(CROSS)gcc
+OBJCOPY = $(CROSS)objcopy
+
+ARCH   = -mcpu=arm7tdmi -mthumb-interwork
+OPT    = -O2
+CFLAGS = $(ARCH) $(OPT) -std=gnu11 -g0 \
+         -ffunction-sections -fdata-sections -fno-strict-aliasing \
+         -Wall -Wextra -Wno-unused-parameter \
+         -DSNT_NANO_FAST_MATH \
+         -I../../include -I../../models/en_us_e12nano -I. \
+         $(CFLAGS_EXTRA)
+ASFLAGS = $(ARCH) -x assembler-with-cpp
+LDFLAGS = $(ARCH) -T gba.ld -nostartfiles \
+          -Wl,--gc-sections -Wl,-Map=build/sano_tts.map \
+          -specs=nano.specs -specs=nosys.specs
+LIBS    = -lm
+
+PORT_C  = snt_port_gba.c sound.c ui.c main.c
+RUNTIME = ../../src/snt_nano.c ../../src/snt_kernels_ref.c
+DATA_C  = data/font_data.c data/rom_front.c data/rom_dec.c \
+          $(foreach i,0 1 2 3 4 5 6 7,data/rom_r$(i)_ids.c data/rom_r$(i)_durs.c data/rom_r$(i)_audio.c)
+
+BUILD   = build
+FIX     = tools/gbafix.py
+FIXTURE = ../../test/fixtures/en_us_e12nano
+
+OBJS    = $(addprefix build/,$(notdir $(PORT_C:.c=.o))) \
+          $(addprefix build/,$(notdir $(RUNTIME:.c=.o))) \
+          $(addprefix build/,$(notdir $(DATA_C:.c=.o))) \
+          build/crt0.o
+
+ROM     = $(BUILD)/sano_tts.gba
+
+.PHONY: all blobs clean test probe
+
+all: $(ROM)
+
+# ---- regenerate embedded ROM data (weights, golden rows, font) -----------
+blobs:
+	@mkdir -p data
+	python3 tools/bin2c.py $(FIXTURE)/front_q8.bin data/rom_front.c snt_rom_front
+	python3 tools/bin2c.py $(FIXTURE)/model_q8.bin data/rom_dec.c snt_rom_dec
+	@for i in 0 1 2 3 4 5 6 7; do \
+	  j=`printf %02d $$i`; \
+	  python3 tools/bin2c.py $(FIXTURE)/r$${j}_ids.bin   data/rom_r$${i}_ids.c   snt_rom_r$${i}_ids; \
+	  python3 tools/bin2c.py $(FIXTURE)/r$${j}_durs.bin  data/rom_r$${i}_durs.c  snt_rom_r$${i}_durs; \
+	  python3 tools/bin2c.py $(FIXTURE)/r$${j}_audio.bin data/rom_r$${i}_audio.c snt_rom_r$${i}_audio; \
+	done
+
+# vendored sources keep their own object paths per file name
+build/%.o: ../../src/%.c | $(BUILD)
+	$(CC) $(CFLAGS) -c $< -o $@
+
+build/%.o: %.c | $(BUILD)
+	$(CC) $(CFLAGS) -c $< -o $@
+
+build/%.o: data/%.c | $(BUILD)
+	$(CC) $(CFLAGS) -c $< -o $@
+
+build/crt0.o: crt0.S | $(BUILD)
+	$(CC) $(ASFLAGS) -c $< -o $@
+
+$(BUILD):
+	mkdir -p $(BUILD)
+
+$(BUILD)/sano_tts.elf: $(OBJS) gba.ld
+	$(CC) $(LDFLAGS) $(OBJS) $(LIBS) -o $@
+
+$(ROM): $(BUILD)/sano_tts.elf
+	$(OBJCOPY) -O binary $< $(BUILD)/sano_tts.bin
+	python3 $(FIX) $(BUILD)/sano_tts.bin $@
+
+# ---- headless CI: autotest ROM via mcore/libretro harness, scrape .dbg ----
+test: all
+	$(MAKE) -f Makefile.gba clean
+	$(MAKE) -f Makefile.gba CFLAGS_EXTRA=-DSNT_GBA_AUTOTEST all
+	@test/test_run.sh $(BUILD)/sano_tts.gba
+
+# Direct mCore runner (preferred CI harness): needs a local libmgba build.
+# See test/mcore_dump.c header comment for the cmake incantation.
+HOSTCC   ?= cc
+MCORE_SRC ?= /path/to/mgba-src
+mcore: test/mcore_dump.c
+	$(HOSTCC) -O2 -o test/mcore_dump $< \
+		-I$(MCORE_SRC)/include -I$(MCORE_SRC)/src \
+		-L$(MCORE_SRC)/build -lmgba -Wl,-rpath,$(MCORE_SRC)/build
+
+# ---- minimal audio-DMA probe (no runtime, no data) -----------------------
+probe: | $(BUILD)
+	$(CC) $(ASFLAGS) -c crt0.S -o build/crt0_probe.o
+	$(CC) $(CFLAGS) -c test/minimal/dma_probe.c -o build/dma_probe.o
+	$(CC) $(LDFLAGS) build/crt0_probe.o build/dma_probe.o -lm -o build/probe.elf
+	$(OBJCOPY) -O binary build/probe.elf build/probe.bin
+	python3 $(FIX) build/probe.bin build/probe.gba
+
+clean:
+	rm -rf $(BUILD)
