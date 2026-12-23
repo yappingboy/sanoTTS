@@ -140,9 +140,12 @@ void irq_handler(unsigned if_eif) {
 /* ---- input ------------------------------------------------------------ */
 static unsigned key_now(void) { return (unsigned)REG_KEYINPUT ^ 0x3FFu; }
 
+extern void ui_palette_refresh(void);
+
 static void vblank(void) {
 	while (REG_VCOUNT >= 160) { }
 	while (REG_VCOUNT < 160) { }
+	ui_palette_refresh(); /* re-present palette after the frame latch */
 }
 
 static void draw_menu(int sel) {

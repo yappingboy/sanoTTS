@@ -16,6 +16,7 @@
  * it directly. Bit map: A=0 B=1 Select=2 Start=3 Right=4 Left=5 Up=6 Down=7.
  */
 #include <stdio.h>
+#include <mgba/internal/gba/video.h>
 #include <stdlib.h>
 #include <string.h>
 #include <mgba/core/core.h>
@@ -64,6 +65,13 @@ int main(int argc, char** argv) {
 	}
 	unsigned long maxFrames = argc > 2 ? strtoul(argv[2], 0, 10) : 900;
 	int keys = argc > 3 && !strcmp(argv[3], "keys");
+	const char* shot = NULL;
+	unsigned long shotFrame = 300;
+	if (argc > 3 && !strcmp(argv[3], "keys") && argc > 4) { shot = argv[4]; shotFrame = ~0ul; }
+	if (argc > 3 && !strncmp(argv[3], "shot", 4)) {
+		shot = argc > 4 ? argv[4] : "shot.ppm";
+		shotFrame = argc > 5 ? strtoul(argv[5], 0, 10) : 300;
+	}
 
 	struct VFile* rom = VFileOpen(argv[1], O_RDONLY);
 	if (!rom) { fprintf(stderr, "no rom\n"); return 2; }
@@ -73,8 +81,8 @@ int main(int argc, char** argv) {
 	mCoreInitConfig(core, NULL);
 	core->init(core);
 
-	static int16_t vbuf[241 * 161 * 3];
-	core->setVideoBuffer(core, (void*) vbuf, 240);
+	static uint32_t vbuf[241 * 161];
+	core->setVideoBuffer(core, vbuf, 240);
 	core->setAudioBufferSize(core, 4096);
 	blip_set_rates(core->getAudioChannel(core, 0), core->frequency(core), SAMPLE_RATE);
 	blip_set_rates(core->getAudioChannel(core, 1), core->frequency(core), SAMPLE_RATE);
@@ -87,6 +95,7 @@ int main(int argc, char** argv) {
 	/* keys-mode state machine */
 	int phase = 0;                 /* 0 menu, 1 golden, 2 production */
 	unsigned long prodStart = 0;
+	unsigned long doneShot = 0;
 	int prodSawClear = 0;          /* window blanked => production really started */
 	for (f = 0; f < maxFrames; ++f) {
 		if (keys) {
@@ -128,7 +137,86 @@ int main(int argc, char** argv) {
 				}
 			}
 		}
-		if (done) break;
+		if (shot && f == shotFrame) {
+			struct GBA* gv = (struct GBA*) core->board;
+			FILE* fp = fopen(shot, "wb");
+			if (fp) {
+				/* 2x-nearest 24-bit BMP (no deps): header + bottom-up BGR rows */
+				int W = 480, H = 160, pitch = W * 3;
+				unsigned char hdr[54]; memset(hdr, 0, 54);
+				hdr[0]='B'; hdr[1]='M';
+				unsigned sz = 54 + (unsigned)pitch * H;
+				hdr[2]=sz; hdr[3]=sz>>8; hdr[4]=sz>>16; hdr[5]=sz>>24;
+				hdr[10]=54; hdr[14]=40;
+				hdr[18]=W; hdr[19]=W>>8; hdr[20]=W>>16; hdr[21]=W>>24;
+				hdr[22]=H; hdr[23]=H>>8; hdr[24]=H>>16; hdr[25]=H>>24;
+				hdr[26]=1; hdr[28]=24;
+				fwrite(hdr, 1, 54, fp);
+				for (int y = 159; y >= 0; --y) {
+					unsigned char row[480*3];
+					for (int x = 0; x < 240; ++x) {
+						uint16_t c = (uint16_t) vbuf[y * 240 + x];
+						unsigned char b = (unsigned char)(((c >> 10) & 31) << 3);
+						unsigned char g = (unsigned char)(((c >> 5) & 31) << 3);
+						unsigned char r = (unsigned char)(((c) & 31) << 3);
+						row[x*6+0]=r; row[x*6+1]=g; row[x*6+2]=b;
+						row[x*6+3]=r; row[x*6+4]=g; row[x*6+5]=b;
+					}
+					fwrite(row, 1, pitch, fp);
+				}
+				fclose(fp);
+				{
+					int nz = 0; uint32_t first = 0;
+					for (int i = 0; i < 240 * 160; ++i)
+						if (vbuf[i]) { if (!nz) first = vbuf[i]; ++nz; }
+					fprintf(stderr, "[vbuf] nonzero=%d first=%08x row0=%08x %08x\n",
+						nz, first, vbuf[0], vbuf[1]);
+				}
+{
+					int hist[6]; uint32_t uniq[6]; int un = 0;
+					for (int i = 0; i < 240*160; ++i) {
+						uint32_t v = (uint32_t) vbuf[i];
+						int found = 0;
+						for (int u = 0; u < un; ++u) if (uniq[u] == v) { ++hist[u]; found = 1; break; }
+						if (!found && un < 6) { uniq[un] = v; hist[un] = 1; ++un; }
+					}
+					{
+						unsigned long w0=0,w1=0;
+						for (int x=0;x<240;++x){ if(vbuf[0*240+x]!=0xFC000000u) ++w0; if(vbuf[16*240+x]!=0xFC000000u) ++w1; }
+						fprintf(stderr, "\n[row0 ink=%lu row16 ink=%lu] r0:", w0, w1);
+						for (int x=0;x<16;++x) fprintf(stderr, " %08x", (uint32_t)vbuf[x]);
+						fprintf(stderr, "\n[r16]");
+						for (int x=0;x<16;++x) fprintf(stderr, " %08x", (uint32_t)vbuf[16*240+x]);
+						fprintf(stderr, "\n");
+					}
+					{ uint16_t* pl = gv->video.palette;
+						fprintf(stderr, "[pal-live] %04x %04x %04x | vbuf[240*4]=%08x\n",
+							pl[0], pl[1], pl[2], vbuf[240*4]); }
+					fprintf(stderr, "[hist]");
+					for (int u = 0; u < un; ++u) fprintf(stderr, " %08x:%d", uniq[u], hist[u]);
+					fprintf(stderr, "\n");
+					uint16_t* vr2 = gv->video.vram;
+					fprintf(stderr, "[tile115] ");
+					for (int i = 0; i < 32; ++i) fprintf(stderr, "%02x", ((uint8_t*)vr2)[115*32+i]);
+					fprintf(stderr, "\n");
+				}
+				fprintf(stderr, "[shot] wrote %s @f=%lu\n", shot, f);
+				fprintf(stderr, "[io] DISPCNT=%04x BG0CNT=%04x\n",
+					gv->memory.io[REG_DISPCNT >> 1], gv->memory.io[REG_BG0CNT >> 1]);
+fprintf(stderr, "[pal] %04x %04x %04x\n", gv->video.palette[0],
+					gv->video.palette[1], gv->video.palette[2]);
+				uint16_t* vr = gv->video.vram;
+				fprintf(stderr, "[map] %04x %04x %04x | [tile0] %04x %04x | [tile1] %04x %04x\n",
+					vr[0x4000/2], vr[0x4000/2+1], vr[0x4000/2+2],
+					vr[0], vr[1], vr[0x20/2], vr[0x20/2+1]);
+				done = 1;
+			}
+		}
+		if (done) {
+			if (shot && keys && !doneShot && f + 45 <= maxFrames) { doneShot = f + 45; }
+			else break;
+		}
+		if (keys && doneShot && f == doneShot) { shotFrame = f; done = 0; doneShot = 0; keys = 0; }
 		drain(core);
 	}
 	{

@@ -161,6 +161,30 @@ SPSR. crt0 registers `irq_entry` into both `[0x02FFFFFC]` and `[0x03007FFC]`
 (never stack-overflow past 0x03007FFC!) plus the linked vector table, so all
 three paths land in the same dispatcher.
 
+## Video / UI gotchas (learned even harder)
+
+The display driver looks simple and still ate an evening. What is actually
+true, verified against the mGBA 0.10.5 core via framebuffer capture:
+
+- **REG_BG0CNT is ONE 16-bit register** (0x4000008): char base, color depth
+  and screen base are bitfields of the same word. There is no "screenbase
+  register" at 0x400000A -- that is BG1CNT. Write the whole word at once
+  (see `REG_BG0CNT` in gba.h).
+- **mCore's scanline renderer consumes nibble-packed tiles**: one u32 per
+  pixel row with 8 pixel color-indices (pixel k = nibble k, pixel 0 =
+  leftmost, tile stride 32 B). Classic planar {plane0..3} rows decode as
+  garbage there. ui.c builds the packed form; on any future emulator or
+  hardware bring-up, re-derive the tile path from GBATEK before trusting
+  pixels.
+- **Palette entries are 15-bit BGR555**: pure red is 0x001F, not 0x01FF
+  (yellow). The core's 32-bit output is 0xAABBGGRR with an alpha tag in
+  the top byte -- decode accordingly when grabbing frames.
+- **BG0 in mode 0 uses palette 0 only**; map-entry bits 12-15 select one
+  of 16 palettes, bits 0-9 the tile index (ASCII-indexed here).
+- The font (`data/font_data.c`) is hepper's `font8x8_basic` in U+0000-007F
+  order, bit0 = leftmost pixel -- regenerate with the snippet in the file
+  header if it ever drifts.
+
 ## Known limits / caveats
 
 - **Retail hardware**: untested (no flash cart in hand). Two BIOS

@@ -19,9 +19,14 @@ typedef volatile uint32_t vs32;
 #define REG_VCOUNT (*(vs16 *)0x04000006)
 #define MODE_0 0x0000
 #define BG0_ON 0x0100
-#define BGCNT_CHARBASE(n) (*(vs16 *)(0x04000008 + 2 * (n)))
-#define BGCNT_SCREENBASE(n) (*(vs16 *)(0x0400000A + 2 * (n)))
-#define BG_MAP_2BPP 0x0800 /* char blocks hold 2bpp tiles */
+/* REG_BG0CNT: char base, color depth and screen base are BITFIELDS OF THE
+ * SAME 16-BIT REGISTER -- there is no separate "screenbase register" at
+ * 0x0A (that's BG1CNT). Build the whole word in one write. */
+#define REG_BG0CNT (*(vs16 *)0x04000008)
+#define BG_CHARBASE(b) (((b) & 3) << 2)   /* tile blocks at VRAM + b*16K */
+#define BG_2BPP       0x0800              /* default is 4bpp */
+#define BG_SCREENBASE(s) (((s) & 0xF) << 8) /* map at VRAM + s*2K */
+#define BG_MAP_2BPP BG_2BPP               /* deprecated alias */
 #define BG_MAP_32x32 0x0000
 #define PALETTE_RAM ((vs16 *)0x5000000)
 #define TILE_RAM ((vs16 *)0x6000000)
