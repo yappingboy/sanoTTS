@@ -43,6 +43,11 @@ void snd_play_all(void);
 /* Playback bytes popped by the DAC since snd_render_reset(). */
 unsigned snd_consumed(void);
 
+/* Load pre-rendered mu-law nibbles into the playback SRAM buffer, as
+ * produced by snd_render_write's packing (even sample -> low nibble).
+ * Returns the nibble count staged, 0 on oversize. */
+unsigned snd_load_nibbles(const unsigned char *src, unsigned nbytes);
+
 /* DMA1 chunk IRQ: 64 playback samples reached the FIFO. Called from the
  * crt0 dispatcher. */
 void snd_dma_irq(void);

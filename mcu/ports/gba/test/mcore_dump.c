@@ -33,6 +33,7 @@
 #define K_A      0x001
 #define K_B      0x002
 #define K_SELECT 0x004
+#define K_R      0x100
 #define K_START  0x008
 #define K_RIGHT  0x010
 #define K_LEFT   0x020
@@ -72,6 +73,10 @@ int main(int argc, char** argv) {
 		if (pd && pd[0]) pcmDump = fopen(pd, "wb");
 	}
 	int keys = argc > 3 && !strcmp(argv[3], "keys");
+	/* "quick" mode: shipped ROM, press R -> baked-audio playback,
+	 * exit on QUICKDONE. One-minute end-to-end audio-chain proof. */
+	int quick = argc > 3 && !strcmp(argv[3], "quick");
+	if (quick) keys = 1;
 	const char* shot = NULL;
 	unsigned long shotFrame = 300;
 	if (argc > 3 && !strcmp(argv[3], "keys") && argc > 4) { shot = argv[4]; shotFrame = ~0ul; }
@@ -115,13 +120,16 @@ int main(int argc, char** argv) {
 	for (f = 0; f < maxFrames; ++f) {
 		if (keys) {
 			uint16_t k = 0;
+			if (quick) {
+				if (f >= 40 && f < 55) k = K_R;
+			} else
 			if (f >= 60 && f < 75) k = K_RIGHT;
 			else if (f >= 90 && f < 105) k = K_LEFT;
 			else if (f >= 120 && f < 135) k = K_START;
 			else if (phase == 2 && prodStart && !prodSawClear && f >= prodStart
 			         && (f - prodStart) % 60 < 20) k = K_SELECT; /* burst until the window blanks: a single 15-frame poke races the ROM's key-release loop */
 			gba->keysActive = k;
-			if (f == 135) phase = 1; /* START consumed; golden run underway */
+			if (f == 135 && !quick) phase = 1; /* START consumed; golden run underway */
 		}
 		core->runFrame(core);
 
@@ -170,7 +178,10 @@ int main(int argc, char** argv) {
 			if (mm[0]) {
 				fprintf(stderr, "[gba] %s\n", mm);
 				int hasDone = strstr(mm, "SNTDONE") != NULL;
-				if (!keys && hasDone) {
+				if (quick && strstr(mm, "QUICKDONE")) {
+					fprintf(stderr, "[phase] quick verdict @f=%lu -> %s\n", f, mm);
+					done = 1;
+				} else if (!keys && hasDone) {
 					done = 1;
 				} else if (keys && phase == 1 && hasDone) {
 					fprintf(stderr, "[phase] golden verdict @f=%lu -> %s\n", f, mm);

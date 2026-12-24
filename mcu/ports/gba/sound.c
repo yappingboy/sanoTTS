@@ -280,6 +280,17 @@ void snd_play_all(void) {
 
 unsigned snd_consumed(void) { return snd_consumed_v; }
 
+/* Load pre-rendered nibbles straight into the SRAM buffer (baked-audio
+ * path: demo playback on-device with zero synth wait). Returns nibble
+ * count stored (0x80-padded overflow is refused, not truncated). */
+unsigned snd_load_nibbles(const unsigned char *src, unsigned nbytes) {
+	if (nbytes > PB_BYTES) return 0;
+	snd_render_reset();
+	for (unsigned i = 0; i < nbytes; i++) PB_SRAM[i] = src[i];
+	pb_wp = nbytes * 2u;
+	return pb_wp;
+}
+
 unsigned snd_dbg_chunks(void) { return dma_chunks; }
 
 /* Content assertion: after each expand, checksum the NEXT-to-play half

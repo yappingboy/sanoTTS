@@ -28,6 +28,7 @@
 #include <string.h>
 
 #include "romdata.h"
+#include "quick.h"
 
 extern void snt_port_timer1_irq(void);
 extern void snt_port_clock_start(void);
@@ -234,7 +235,43 @@ static void draw_menu(int sel) {
 	}
 	ui_text(0, 13, UI_WHITE, "START=golden gate");
 	ui_text(0, 14, UI_WHITE, "SELECT=production");
+	ui_text(0, 15, UI_RED, "R=baked audio (instant)");
 	ui_text(0, 17, UI_RED, "neural TTS on ARM7TDMI");
+}
+
+/* Baked utterance: golden row 0 rendered offline into ROM. Playback is
+ * bit-identical to a golden render of the same row, and takes ONE
+ * second of device time -- the audio chain judgeable on handhelds that
+ * would otherwise sit through 13+ minutes of synthesis first. */
+static void run_quick(void) {
+	dbg_reset();
+	ui_cls();
+	ui_text(0, 0, UI_WHITE, "QUICK PLAY (BAKED)");
+	ui_text(0, 2, UI_WHITE, "play ");
+	{
+		unsigned n = snd_load_nibbles(quick_nibbles, QUICK_NIB_BYTES);
+		char ln[32];
+		char *p = ln;
+		*p++ = 'n'; *p++ = '=';
+		p = fmt_u(p, n);
+		*p = 0;
+		ui_text(0, 1, UI_WHITE, ln);
+		if (n) {
+			extern void (*snd_play_hook)(unsigned, unsigned);
+			snd_play_hook = ui_play_progress;
+			snd_play_all();
+			snd_play_hook = 0;
+		}
+		p = ln;
+		*p++ = 'q'; *p++ = 'd'; *p++ = 'o'; *p++ = 'n'; *p++ = 'e'; *p++ = '=';
+		p = fmt_u(p, snd_consumed());
+		*p = 0;
+		dbg_line(ln); /* QUICKDONE scraped by the harness */
+		dbg_line("QUICKDONE");
+	}
+	ui_text(0, 18, UI_RED, "START again");
+	while (!(key_now() & (KEY_START | KEY_SELECT))) { vblank(); }
+	while (key_now() & (KEY_START | KEY_SELECT)) { vblank(); }
 }
 
 static void run_row(int sel, int golden) {
@@ -413,6 +450,12 @@ int main(void) {
 			}
 			if (k & KEY_START)  go = 1;
 			else if (k & KEY_SELECT) go = 0;
+			else if (k & KEY_R) {
+				run_quick();
+				while (key_now()) { vblank(); }
+				go = -2; /* back to menu redraw, no row run */
+				break;
+			}
 			else vblank();
 		}
 		if (go == 1) run_row(sel, 1);
