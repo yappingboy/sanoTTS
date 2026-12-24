@@ -3,40 +3,49 @@
  *
  * sound.c -- render-then-playback engine (see sound.h for WHY).
  *
- * Transport (settled after reading mCore's audio.c/dma.c/timer.c and
- * empirically probing with dedicated ROMs; /tmp/pr*.pcm dumps):
+ * Transport (settled after reading mCore's audio.c/dma.c/timer.c, the
+ * pattch-openclaw/gba-sound-player clock ruling, and empirical probes):
  *
- *  - FIFO DMA IS the mechanism. mCore pops one FIFO ENTRY per timer0
- *    overflow, and re-arms DMA for exactly FOUR entries whenever a pop
- *    finds free > 4 (audio.c GBAAudioSampleFIFO). Push volume is
- *    demand-driven, so pump and drain can never race: the content clock
- *    is timer0 itself -- exact, by construction.
- *  - DAC: entries are uint32 holding FOUR int8 pcm samples (GBATEK
- *    packing, verified for mCore by the MCORE_AUD harness tap): each
- *    timer0 overflow pops one entry and the mixer feeds its bytes to the
- *    int8_t samples[] ring through the >>8 chain, one byte per overflow
- *    -- so the content clock is timer0 exactly (2097 = 8000.58 Hz) and
- *    the same buffer is hardware-correct. Getting this wrong produced
- *    the whole saga: cccc replication = 4x slow motion; int16 words =
- *    byte-truncated noise. Offset binary (0x80 center) under int8 is
- *    exactly centered.
+ *  - HARDWARE TRUTH: the FIFO DAC consumes one byte every 512 cycles --
+ *    a fixed 32768 B/s -- no matter what any timer thinks. A word of
+ *    FOUR CONSECUTIVE samples therefore plays 4x fast-forward on real
+ *    hardware (this was the "angry bees": chipmunk speed, confirmed by
+ *    the reference player's clock profile c32768 = 2^24/512, measured
+ *    on two GBA units). The hardware-correct buffer holds each pcm
+ *    sample REPLICATED FOUR TIMES (word = cccc, GBATEK hold): content
+ *    rate = 32768/4 = 8192 Hz. The timer refills 4 bytes per tick at
+ *    the DAC's own 32768 Hz -- the reference player's cadence too --
+ *    so the FIFO never gaps and hardware flow control absorbs it.
+ *  - mCORE TRUTH: pops one FIFO ENTRY per timer0 overflow and injects
+ *    one fresh byte per tick into its 256-slot ring (audio.c). At the
+ *    32768 Hz timer every ring slot is fresh -- no stale replay -- and
+ *    content advances at 32768/4 = 8192 Hz there too. Same buffer, same
+ *    rate, both cores.
+ *  - The 1.024x wrinkle: content is rendered at 8000 Hz (FIR 3:1 from
+ *    24k) but played at 8192 Hz on both cores -- 1.024x fast, +41
+ *    cents. The GBA FIFO has exactly one clock per replication factor;
+ *    32768/4 = 8192 is the closest to 8000. Documented, not hidden
+ *    (the reference repo's Q14 pitch ruling says the same).
  *  - CPU-written FIFO pumping (timer2 IRQ) was tried and REJECTED: mCore
  *    ignores byte/halfword FIFO writes entirely (io.c dispatch), and a
  *    u32 pump at the pop rate is a same-rate phase race -- measured tone
  *    237 Hz instead of 200 Hz from overwrite drops. DMA is immune.
  *  - DMA IRQ fires per 4-entry chunk (dma.c completion path runs after
- *    every re-armed chunk), which doubles as the progress counter. SAD
- *    mid-stream writes are ignored (nextSource latches only at enable),
- *    so the ping-pong halves are swapped by a full disable/re-enable --
- *    sub-microsecond in a busy loop, invisible behind the 16-entry FIFO.
+ *    every re-armed chunk), which doubles as the progress counter --
+ *    with cccc words that is 4 samples per IRQ. SAD mid-stream writes
+ *    are ignored (nextSource latches only at enable), so the ping-pong
+ *    halves are swapped by a full disable/re-enable -- sub-microsecond
+ *    in a busy loop, invisible behind the 16-entry FIFO.
  *
  * Pipeline:
  *   render:  float s16 @24k --[x2 gain]--> FIR [1,2,1]/4 (exact 3:1)
  *            --> pcm byte --> 4-bit mu-law nibble --> cart SRAM (0x0E000000)
- *   play:    nibbles expanded (DEC) into ping-pong IWRAM word buffers,
- *            DMA1 (FIFO mode, 32-bit, repeat, IRQ) drains them 4 words
- *            per timer0 pop at TM_RELOAD = 16.777216 MHz / 2097
- *            = 8000.58 Hz.
+ *   play:    nibbles expanded (DEC) to cccc FIFO words in ping-pong
+ *            IWRAM buffers, DMA1 (FIFO mode, 32-bit, repeat, IRQ) feeds
+ *            4 words per timer0 overflow; timer0 runs at the DAC's own
+ *            32768 Hz so every mixer slot gets a fresh byte (no stale
+ *            replay on mCore, no FIFO gap on hardware). Content rate
+ *            32768/4 = 8192 Hz on both cores.
  */
 #include "gba.h"
 #include "sound.h"
@@ -47,20 +56,25 @@
 #define PB_NIBS   (PB_BYTES * 2)
 
 #ifndef TM_RELOAD
-#define TM_RELOAD 2097 /* 16.777216 MHz / 2097 = 8000.58 Hz */
+#define TM_RELOAD 512u /* 512 cycles/tick at 16.777216 MHz = 32768 Hz --
+	                     * the DAC's own drain rate and the exact timer
+	                     * the reference player uses (TM1_RELOAD = -CHUNK
+	                     * with CHUNK=512 samples at c32768). Each tick
+	                     * refills 4 identical bytes (cccc): content rate
+	                     * is 32768/4 = 8192 Hz on BOTH cores -- hardware
+	                     * by drain, mCore by pop (one fresh byte/tick).
+	                     * Slower timers starve mCore's ring (stale-slot
+	                     * replay, measured 0.31 samples/tick at 8192). */
 #endif
 
-/* Ping-pong playback halves as FIFO WORDS: each u32 entry carries FOUR
- * consecutive int8 pcm samples (GBATEK packing; proven for mCore by the
- * MCORE_AUD FIFO tap and the walk-v8 `dma=` telemetry: 512 IRQs for a
- * 2048-word cccc half = 512 re-arm chunks of 4 entries). PB_HALF_W words
- * = 4x samples per half: 2560 words = 10240 samples = 1.28 s, fitting
- * the IWRAM budget between .data/.bss and the mode stacks (ld assert).
- * Plain .bss: it lands in IWRAM anyway (crt0-copied), and a data section
- * attribute here would collide with the .iwram *code* section above. */
+/* Ping-pong playback halves as FIFO WORDS: one pcm sample per u32, the
+ * cccc replication the hardware DAC needs (see header). Walk telemetry
+ * confirms the mCore push shape: 512 IRQs for a 2048-word half = 512
+ * re-arm chunks of 4 entries. PB_HALF_W words = PB_HALF_W samples:
+ * 2560 samples = 0.3125 s per half; plain .bss lands in IWRAM anyway. */
 #define PB_HALF_W  2560u
-#define PB_HALF_S  (PB_HALF_W * 4u)
-#define PB_SAMPLES_PER_IRQ 16u /* one re-arm chunk = 4 entries = 16 samples */
+#define PB_HALF_S  PB_HALF_W
+#define PB_SAMPLES_PER_IRQ 4u /* one re-arm chunk = 4 entries = 4 samples */
 static unsigned pb_half[2][PB_HALF_W] __attribute__((aligned(32)));
 
 /* render state */
@@ -127,18 +141,28 @@ static void arm_half(int h) {
 
 void snd_init(void) {
 	enc_init();
-	REG_SOUNDBIAS = 0x0600;
+	/* SOUNDBIAS 0x8200 = BIOS default (bit9 fast-amp ON, initial code
+	 * 0x200). Writing 0x0600 -- as this file used to -- zeroes bits
+	 * 15:14, and mCore DERIVES ITS ENTIRE DAC RING FROM THEM:
+	 *   sampleInterval = 0x200 >> resolution;  maxSample = 2 << resolution
+	 * With resolution 0 the "ring" is 2 slots and the mixer consumes
+	 * slot 0 -- which FIFO writes never touch (pops stamp the TOP slots
+	 * only): half the output stream is stale forever. That was the
+	 * "angry bees" the listener heard in mGBA -- not the packing, not
+	 * the timer. Retail games leave 0x8200; so do we. */
+	REG_SOUNDBIAS = (short)0x8200;
 	/* master enable FIRST: mGBA mangles SOUNDCNT_H writes that arrive
 	 * while the audio block is powered down (observed: bits dropped). */
 	REG_SOUNDCNT_X = SND_ENABLE;
-	REG_SOUNDBIAS = 0x0600;
+	REG_SOUNDBIAS = (short)0x8200;
 	REG_SOUNDCNT_H = SND_DMA_A_TIMER0 | SND_DMA_A_100 |
 	                 SND_DMA_A_LEFT | SND_DMA_A_RIGHT;
 
-	/* timer0 overflows pop FIFO A -> that IS the 8000.58 Hz content
-	 * clock (mCore timer.c -> GBAAudioSampleFIFO; GBATEK agrees).
-	 * The streaming-era reload (65536-32768 => 512 Hz) stretched audio
-	 * 64x: "angry bees" round one. */
+	/* timer0 at 32768 Hz -- the DAC's own cadence, matching the
+	 * reference player (TM reload = -512). Hardware drains 32768 B/s
+	 * and cccc words make that 8192 content samples/s; mCore pops one
+	 * fresh byte per tick into the ring. (First bee round: reload
+	 * 65536-32768 ran timer0 at 512 Hz -- a 64x slow-motion stretch.) */
 	REG_TM0CNT_L = (short)(65536 - TM_RELOAD);
 	REG_TM0CNT_H = TM_ENABLE | TM_PRESC_1;
 
@@ -186,36 +210,31 @@ void snd_render_write(const float *in, int n) {
 }
 
 /* Expand nibbles [i0, i0+n) into FIFO words at dst (n <= PB_HALF_S).
- * THE MODEL (internal/gba/audio.h + MCORE_AUD FIFO tap + walk telemetry;
- * every earlier guess cost a round of walks):
- *   - entries are uint32; the mixer ring is int8_t samples[];
- *   - timer0 overflow pops ONE entry; the mixer then feeds its four bytes
- *     to the DAC through the `internalSample >>= 8` chain, one int8 per
- *     overflow: FOUR SAMPLES PER ENTRY, consumed at the timer0 rate;
- *   - so one word packs FOUR consecutive pcm bytes, little-endian first
- *     (GBATEK's own packing -- real hardware pops the same 4 bytes at the
- *     same rate, so this buffer finally plays identically on both);
- *   - int8 reinterpretation of the offset-binary pcm byte is exactly
- *     centered (0x80 -> 0); cccc-replicated words play every sample four
- *     times (measured 4x slow-motion stretch); int16-valued words
- *     truncate to (c-128)<<6 mod 256: full-energy noise (2809 distinct
- *     dump levels instead of 15 -- the spk6/spk7 fingerprint). */
+ * THE MODEL (hardware + mCore, see header):
+ *   - the DAC consumes one byte every 512 cycles (32768 B/s) -- GBATEK,
+ *     and the reference player's measured clock (2^24/512, two units);
+ *   - so a word holds ONE sample replicated FOUR TIMES (cccc): content
+ *     runs at 32768/4 = 8192 Hz with the timer refilling 4 B/tick;
+ *   - mCore pops one entry per timer overflow and injects one fresh
+ *     byte per pop: at the same 8192 Hz timer it advances one sample
+ *     per tick -- the same buffer, the same rate, both cores;
+ *   - int8 of the offset-binary pcm byte is exactly centered (0x80 ->
+ *     0). Wrong guesses, all measured in dumps: four CONSECUTIVE bytes
+ *     per word played 4x fast on hardware (the "angry bees"); int16-
+ *     valued words truncate to (c-128)<<6 mod 256 = full-energy noise
+ *     (2809 distinct dump levels instead of 15 -- the spk6/spk7
+ *     fingerprint). */
 __attribute__((section(".iwram")))
 static void expand_nibs(unsigned i0, unsigned n, unsigned *dst) {
-	unsigned words = (n + 3u) >> 2;
-	for (unsigned w = 0; w < words; w++) {
-		unsigned word = 0;
-		for (unsigned j = 0; j < 4u; j++) {
-			unsigned k = i0 + (w << 2) + j;
-			unsigned c = 0x80;
-			if (k < pb_wp && k < i0 + n) {
-				unsigned b = PB_SRAM[k >> 1];
-				unsigned nib = (k & 1) ? (b >> 4) : (b & 0xF);
-				c = DEC[nib];
-			}
-			word |= c << (8u * j);
+	for (unsigned i = 0; i < n; i++) {
+		unsigned k = i0 + i;
+		unsigned c = 0x80;
+		if (k < pb_wp) {
+			unsigned b = PB_SRAM[k >> 1];
+			unsigned nib = (k & 1) ? (b >> 4) : (b & 0xF);
+			c = DEC[nib];
 		}
-		dst[w] = word;
+		dst[i] = c * 0x01010101u;
 	}
 }
 
@@ -285,8 +304,8 @@ volatile unsigned pump_direct;
 extern unsigned char probe_pat[512];
 /* Must be called AFTER REG_IME=1: snd_play_all busy-waits on IRQs. */
 void snd_probe_run(void) {
-	/* 2.5 s staircase: all 16 DEC levels, 200 samples each = 40 Hz
-	 * fundamental at 8000.58 Hz. Dump cycle time distinguishes every
+	/* 2.5 s staircase: all 16 DEC levels, 200 samples each = 40.96 Hz
+	 * fundamental at 8192 Hz. Dump cycle time distinguishes every
 	 * competing drain-clock hypothesis (2x/4x/8x stretch, 2.62x). */
 	for (unsigned k = 0; k < 16u * 200u; k++)
 		pb_put_nib(ENC[DEC[(k / 200u) & 15u]]);

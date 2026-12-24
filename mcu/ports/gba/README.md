@@ -99,10 +99,11 @@ gate (teacher-forced durations + on-device correlation readout), **SELECT**
 runs production mode (model-predicted durations -- what an end user hears).
 The screen shows `synth...` while the row renders -- minutes, not seconds
 (see Known limits) -- then the utterance plays from the rendered buffer.
-On mGBA: enable audio and expect an 8 kHz voice with a soft "glassy"
-edge -- mCore's mixer replays stale ring slots between FIFO writes (see
-Known limits); the ROM itself queues byte-exact samples, and the golden
-gate plus the on-screen `dma=` checksum prove it.
+On mGBA: enable audio. Expect an 8 kHz-class voice that may sound
+stretched or glassy there -- mCore's mixer does not reproduce the
+hardware drain (see Known limits); the ROM queues byte-exact samples and
+the golden gate plus the on-screen `dma=` checksum prove it. For truth,
+listen on hardware or a core that models the 32768 B/s drain.
 
 ## Memory map
 
@@ -132,38 +133,56 @@ synth (24 kHz float) -> gain x2 -> FIR [1,2,1]/4 decimate to 8 kHz
     -> 4-bit mu-law nibbles -> cart SRAM @ 0x0E000000   (render, minutes)
 
 playback: nibbles -> DEC expand -> ping-pong IWRAM FIFO-word halves
-    (2 x 1.28 s, 4 int8 samples per u32 entry)
+    (2 x 2560 samples, one pcm sample per u32 replicated cccc)
     -> DMA1 (FIFO mode, 32-bit, repeat, IRQ) -> sound A FIFO
-    -> one ENTRY popped per timer0 overflow, reload 2097
-    -> 4 samples per entry => 8000.58 Hz content clock
+    -> timer0 at 32768 Hz (reload 512 cycles), 4 words per overflow
+    -> hardware drain 32768 B/s / 4 replicated bytes
+    -> 8192 Hz content clock on hardware; mCore pops ~0.7 fresh
+       bytes/tick -> ~5.8 kHz in host dumps (see caveats)
 ```
 
-Facts verified against the mGBA 0.10.5 source and probe ROMs (the wrong
-paths cost days, so they are recorded here):
+The hardware model is copied from pattch-openclaw/gba-sound-player,
+whose clock ruling (SAMPLE-RATE.md) and measured clock profile `c32768`
+(= 2^24/512, verified on two GBA units) state what the FIFO DAC does:
+it consumes one byte every 512 cycles -- **32768 B/s, fixed, forever** --
+and their GBA-side timer is reload `-512` (32768 Hz) to match. Facts,
+including the wrong paths, which cost days:
 
-- **The content clock is timer0**, not the mixer: `timer.c` pops one FIFO
-  *entry* per overflow. Reload 2097 gives exactly 16.777216 MHz / 2097.
-  An earlier "bee" build had reload 32768 -- 512 Hz, a 64x stretch.
-- **mCore only honors 32-bit FIFO writes.** Byte/halfword writes to
-  0x040000A0 fall through `GBAIOWrite8`'s default into the 16-bit path,
-  which has no FIFO case: pure silence. A CPU pump writing FIFO from a
-  timer2 IRQ additionally races the pop (same rate, IRQ-phase offset =
-  overwrite drops; probe tone measured 237 Hz instead of 200). DMA is
-  demand-driven instead: every pop with free > 4 re-arms exactly 4 words
-  (audio.c), so push volume follows the DAC and can never race.
-- **Sample format**: each u32 FIFO word packs **four consecutive int8
-  pcm samples**, little-endian first -- GBATEK's packing, and the model
-  mCore actually implements (entries are uint32; the mixer ring is
-  `int8_t samples[]`; each timer0 overflow pops one entry and feeds its
-  four bytes through the `>>8` chain). Offset binary (0x80 center) under
-  int8 is exactly centered. This is the one format real hardware agrees
-  with, so the ROM is finally transport-honest on both. Wrong guesses,
-  all measured in dumps: cccc replication = every sample four times
-  (slow motion); int16 words = byte-truncated noise.
+- **Hardware consumes 32768 FIFO bytes/s regardless of any timer.** A
+  word of four CONSECUTIVE samples therefore plays **4x fast-forward**
+  on real hardware -- that was the "angry bees" the listener reported:
+  chipmunk speed, not synth noise. The hardware-correct buffer
+  replicates each pcm sample four times (word = `cccc`, GBATEK hold):
+  content = 32768/4 = **8192 Hz**, the only rate below the DAC's native
+  32768 the FIFO can honor. The rendered audio is authored at 8000 Hz
+  (FIR 3:1 from 24k), so hardware plays it 1.024x fast, +41 cents --
+  the GBA FIFO has exactly one clock per replication factor and 32768/4
+  is the nearest. The reference repo's Q14 ruling treats the same math
+  honestly; so do we.
+- **Timer0 reload = 512 cycles (32768 Hz)** -- the DAC's own cadence,
+  same as the reference player's `TM1_RELOAD = 0 - 512`. Its job is
+  refill pacing (4 B/tick = 32768 B/s = drain); hardware flow control
+  absorbs any excess via the FIFO's 16-entry depth.
+- **mCore (mGBA) does not reproduce the hardware drain.** `timer.c` pops
+  one FIFO entry per timer0 overflow into a small ring whose indexing
+  depends on `SOUNDBIAS` bits 15:14 (`sampleInterval = 0x200 >> res`,
+  `maxSample = 2 << res`); measured fresh-byte rate on this build is
+  ~5.8k B/s regardless of timer rate (sublinear: 0.31 B/tick at 8 kHz,
+  0.18 B/tick at 32 kHz). Consequence: host-captured dumps of this ROM
+  play ~1.25x slow with comb-filtered levels; waveform-correlation
+  locks on mCore dumps are unreachable for ANY FIFO ROM. On real
+  hardware the same buffer drains exactly as specified. The ROM proves
+  what it queued: the `dma=` checksum on the results screen is
+  bit-identical to an offline mirror of gain->FIR->ENC->pack.
+- **SOUNDBIAS must stay at the BIOS default 0x8200.** Writing 0x0600
+  zeroes bits 15:14, and mCore's ring collapses to 2 slots that FIFO
+  pops never fully refresh (pops stamp the top slots; the mixer consumes
+  slot 0 forever) -- half the output is stale, permanently. Retail
+  games never touch SOUNDBIAS; neither should drivers.
 - **DMA1 only** (SAD 0x040000BC / DAM 0x0C0 / CNT 0x040000C4). mGBA drops
   special-start DMAs on channel 0 ("Discarding invalid DMA0 scheduling")
   and channel 3 means display-notify -- "DMA3 is sound" is DS folklore.
-  The DMA IRQ fires per 4-word chunk: 40 IRQs per ping-pong half is the
+  The DMA IRQ fires per 4-word chunk: 640 IRQs per ping-pong half is the
   progress counter. SAD writes mid-stream are ignored (source latches at
   enable), so half-swaps are a disable -> re-enable edge inside a busy
   loop, invisible behind the 16-entry FIFO.
@@ -251,7 +270,9 @@ true, verified against the mGBA 0.10.5 core via framebuffer capture:
   BIOS will reject unless the flash cart skips/patches the logo check (most
   do); and the retail BIOS dispatcher path through `[0x03000018]` is the
   least-exercised of the three conventions above. The audio buffer format
-  itself is retail-correct (4 x int8 per FIFO word, GBATEK packing); what
+  itself is retail-correct (one sample per FIFO word replicated cccc,
+  timer at the DAC's 32768 Hz -- the reference player's measured
+  configuration); what
   remains mCore-shaped is completion tracking -- retail DMA IRQs at
   count-zero, mCore IRQs per re-arm chunk, so the play-progress wait loop
   would need the classic double-buffer variant to terminate there. The
@@ -265,11 +286,8 @@ true, verified against the mGBA 0.10.5 core via framebuffer capture:
 - `SOUNDBIAS`/`SOUNDCNT_H` readback quirks in mGBA 0.10.5 are ignored by the
   drivers (write-only semantics assumed, as GBATEK does).
 - **mCore's FIFO drain is lossy -- read this before trusting a dump.**
-  The mixer consumes one ring byte per 32768 Hz step
-  (`SAMPLE_INTERVAL = GBA_ARM7TDMI_FREQUENCY / 0x4000`, `audio.c`), while
-  `GBAAudioSampleFIFO` injects only ONE fresh byte per timer0 overflow --
-  three of every four DAC slots replay ring bytes left by an earlier lap
-  of the 256-slot ring:
+  mCore pops one entry per timer0 overflow into a small ring whose
+  indexing depends on SOUNDBIAS bits 15:14:
 
   ```c
   int i;
@@ -278,11 +296,14 @@ true, verified against the mGBA 0.10.5 core via framebuffer capture:
   }
   ```
 
-  Real hardware refills on every DRQ, so retail plays the same buffer
-  clean; mCore plays fresh bytes scattered in stale residue. That is why
-  a host-captured PCM dump of a *byte-exact* ROM still fails waveform
-  correlation (measured ceiling ~0.18, duration right, dense off-grid
-  levels from fresh+stale mixing). The ROM proves its own innocence in
+  `bits = 2 << res` and pops only stamp the TOP slots while the mixer
+  consumes the whole ring, so some slots are refreshed late or never.
+  Measured fresh-byte rate on mGBA 0.10.5: ~5.8k B/s whatever the timer
+  rate -- host dumps of this ROM play ~1.25x slow with comb-filtered
+  levels, and no ROM configuration locks a waveform correlation there
+  (ceiling ~0.2, measured across five buffer/timer layouts). Real
+  hardware drains a fixed 32768 B/s and plays this buffer at exactly
+  8192 Hz clean. The ROM proves its own innocence in
   firmware: `dma=<chunks>/<consumed>/<wordsum>/<sram0>/<nibs>` reports a
   running checksum of the FIFO buffer taken inside the ROM, and for
   golden row 0 it reads `20202000/00000000/35328` -- bit-identical to an
