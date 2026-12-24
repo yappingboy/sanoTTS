@@ -75,6 +75,14 @@ int main(int argc, char** argv) {
 	const char* shot = NULL;
 	unsigned long shotFrame = 300;
 	if (argc > 3 && !strcmp(argv[3], "keys") && argc > 4) { shot = argv[4]; shotFrame = ~0ul; }
+	/* keys mode extra: `keys <bmp> <midframe> <midshot.bmp>` writes a
+	 * screenshot mid-run without disturbing the state machine */
+	const char* midPath = NULL;
+	unsigned long midFrame = ~0ul;
+	if (argc > 3 && !strcmp(argv[3], "keys") && argc > 6) {
+		midFrame = strtoul(argv[5], 0, 10); midPath = argv[6];
+	}
+	int midPend = 0; const char* shotSave = NULL; unsigned long sfSave = ~0ul;
 	if (argc > 3 && !strncmp(argv[3], "shot", 4)) {
 		shot = argc > 4 ? argv[4] : "shot.ppm";
 		shotFrame = argc > 5 ? strtoul(argv[5], 0, 10) : 300;
@@ -183,6 +191,10 @@ int main(int argc, char** argv) {
 				}
 			}
 		}
+		if (midPath && f == midFrame) {
+			shotSave = shot; sfSave = shotFrame;
+			shot = midPath; shotFrame = f; midPend = 1;
+		}
 		if (shot && f >= shotFrame) { /* >=: the doneShot handoff lands one frame before this check */
 			struct GBA* gv = (struct GBA*) core->board;
 			FILE* fp = fopen(shot, "wb");
@@ -257,6 +269,10 @@ fprintf(stderr, "[pal] %04x %04x %04x\n", gv->video.palette[0],
 					vr[0], vr[1], vr[0x20/2], vr[0x20/2+1]);
 				done = 1;
 			}
+		}
+		if (midPend) { /* mid-run shot done: restore and keep walking */
+			shot = shotSave; shotFrame = sfSave; done = 0; midPend = 0;
+			fprintf(stderr, "[midshot] wrote @f=%lu, continuing\n", f);
 		}
 		if (keys && doneShot && f >= doneShot) { shotFrame = f; done = 0; doneShot = 0; keys = 0; }
 		if (done) {

@@ -98,6 +98,53 @@ static char *fmt_f3(char *p, double v) { /* 3 decimals, non-negative */
 	return p;
 }
 
+/* Live HUD hook: ROM-side progress painter. pcm_cb is IWRAM-resident and
+ * ROM is outside BL range from there, so every call goes through a
+ * function pointer (BX: no range limit) -- same trick as the IRQ stubs. */
+static unsigned ui_total_s; /* expected 24k samples, 0 = unknown (prod)  */
+static void (*live_hook)(unsigned);
+
+static void ui_progress(unsigned done) {
+	ui_text(0, 2, UI_WHITE, "render ");
+	ui_fix1(7, 2, UI_WHITE, done / 240u); /* hundredths of audio second */
+	ui_text(13, 2, UI_WHITE, "of");
+	if (ui_total_s) {
+		ui_fix1(16, 2, UI_WHITE, ui_total_s / 240u);
+		unsigned pct = (unsigned)((unsigned long long)done * 100ull /
+		                          ui_total_s);
+		if (pct > 100u) pct = 100u;
+		ui_num(21, 2, UI_WHITE, pct);
+		ui_text(25, 2, UI_WHITE, "%");
+		char bar[32];
+		char *p = bar;
+		*p++ = '[';
+		unsigned fill = (unsigned)((unsigned long long)done * 28ull / ui_total_s);
+		if (fill > 28u) fill = 28u;
+		for (unsigned i = 0; i < 28u; i++) *p++ = (i < fill) ? '#' : '.';
+		*p++ = ']';
+		*p = 0;
+		ui_text(0, 12, UI_WHITE, bar);
+	} else {
+		ui_text(16, 2, UI_WHITE, "???");
+	}
+}
+
+static void ui_play_progress(unsigned done, unsigned total) {
+	ui_text(0, 2, UI_WHITE, "play ");
+	ui_fix1(5, 2, UI_WHITE, done / 80u); /* samples are 8 kHz now */
+	ui_text(11, 2, UI_WHITE, "of");
+	if (total) ui_fix1(14, 2, UI_WHITE, total / 80u);
+	unsigned pct = total
+		? (unsigned)((unsigned long long)done * 100ull / total) : 0u;
+	if (pct > 100u) pct = 100u;
+	char ln[8];
+	char *p = ln;
+	p = fmt_u(p, pct);
+	*p++ = '%';
+	*p = 0;
+	ui_text(20, 2, UI_WHITE, ln);
+}
+
 /* ---- correlation accumulation (double: 100k-sample sums need mantissa) */
 static const float *corr_ref;
 static double s_xx, s_xy, s_yy;
@@ -130,6 +177,16 @@ static int pcm_cb(const float *pcm, int n, void *user) {
 	}
 #endif
 	snd_render_write(pcm, n);
+	{
+		/* repaint every 0.2 s of audio; on run restart s_n < last_hud
+		 * wraps unsigned arithmetic huge -> first repaint is immediate,
+		 * so no explicit reset is needed */
+		static unsigned last_hud;
+		if (live_hook && s_n - last_hud >= 4800u) {
+			last_hud = s_n;
+			live_hook(s_n);
+		}
+	}
 	return 0;
 }
 
@@ -196,6 +253,9 @@ static void run_row(int sel, int golden) {
 	s_xx = s_xy = s_yy = 0.0;
 	s_n = 0;
 	snd_render_reset();
+	ui_total_s = golden ? r.samples : 0;
+	live_hook = ui_progress;
+	ui_progress(0);
 
 	snt_nano_config cfg;
 	cfg.front_blob = snt_rom_front;
@@ -229,7 +289,17 @@ static void run_row(int sel, int golden) {
 		dbg_line("SNTDONE");
 		return;
 	}
-	snd_play_all();
+	/* play-phase HUD: sound.c calls the hook after each staged half */
+	{
+		extern void (*snd_play_hook)(unsigned, unsigned);
+		live_hook = 0;
+		ui_text(0, 12, UI_WHITE,
+		        "                              "); /* clear bar */
+		snd_play_hook = ui_play_progress;
+		snd_play_all();
+		snd_play_hook = 0;
+	}
+	ui_text(0, 2, UI_WHITE, "          ");
 	{
 		extern unsigned snd_dbg_chunks(void);
 		extern unsigned snd_dbg_content(unsigned *, unsigned *);

@@ -231,6 +231,15 @@ true, verified against the mGBA 0.10.5 core via framebuffer capture:
 
 ## Known limits / caveats
 
+- **Live HUD**: during the minutes-long render the screen shows
+  `render <audio-s> of <total> <pct>%` plus a bar (row 12), refreshed
+  every 0.2 s of audio from the sample callback; playback shows
+  `play <s> of <s> <pct>%` per staged half. The bar is back-loaded --
+  the acoustic front-end runs before any audio flows through the
+  callback, so percent-of-audio sits near zero until the vocoder
+  starts. IWRAM-resident code reaches these ROM painters through
+  function pointers (BX, no BL range limit), same trick as the IRQ
+  stubs.
 - **Real-time factor**: ~180x slower than real time under mCore on a
   desktop CPU -- and no GBA JIT exists anywhere, so that is the class of
   target, not a bug in this port. A 4.4 s utterance takes ~17 minutes to

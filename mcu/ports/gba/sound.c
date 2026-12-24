@@ -219,6 +219,10 @@ static void expand_nibs(unsigned i0, unsigned n, unsigned *dst) {
 	}
 }
 
+/* Optional HUD hook (ROM sets it; we are IWRAM so calls go through a
+ * pointer). Fired at play start and after every staged half. */
+void (*snd_play_hook)(unsigned done, unsigned total);
+
 void snd_play_all(void) {
 	unsigned nibs = pb_wp;
 	if (!nibs) return;
@@ -229,6 +233,7 @@ void snd_play_all(void) {
 	expand_nibs(0, PB_HALF_S, pb_half[0]); /* pads with silence */
 	dbg_content_take(0);
 	arm_half(0);
+	if (snd_play_hook) snd_play_hook(0, nibs);
 
 	while (i < total) {
 		unsigned remain = total - i;
@@ -242,6 +247,10 @@ void snd_play_all(void) {
 		}
 		while (dma_chunks < s / PB_SAMPLES_PER_IRQ) { /* IRQ-driven progress */ }
 		snd_consumed_v += s;
+		if (snd_play_hook) {
+			unsigned d = (snd_consumed_v > nibs) ? nibs : snd_consumed_v;
+			snd_play_hook(d, nibs);
+		}
 		i += s;
 		if (i >= total) break;
 		h ^= 1;
