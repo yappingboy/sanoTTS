@@ -40,6 +40,7 @@
 static unsigned long long energy, nz, framesOut;
 static int maxabs;
 static int16_t sbuf[0x4000];
+static FILE* pcmDump = NULL; /* MCORE_PCM env: append left-channel int16 stream */
 
 static void drain(struct mCore* core) {
 	int avail = blip_samples_avail(core->getAudioChannel(core, 0));
@@ -49,6 +50,7 @@ static void drain(struct mCore* core) {
 		blip_read_samples(core->getAudioChannel(core, 1), sbuf + 1, n, true);
 		for (int i = 0; i < produced; ++i) {
 			int v = sbuf[i * 2];
+			if (pcmDump) { int16_t s = (int16_t)v; fwrite(&s, 2, 1, pcmDump); }
 			int a = v < 0 ? -v : v;
 			if (a > maxabs) maxabs = a;
 			if (v) ++nz;
@@ -65,6 +67,10 @@ int main(int argc, char** argv) {
 		return 2;
 	}
 	unsigned long maxFrames = argc > 2 ? strtoul(argv[2], 0, 10) : 900;
+	{
+		const char* pd = getenv("MCORE_PCM");
+		if (pd && pd[0]) pcmDump = fopen(pd, "wb");
+	}
 	int keys = argc > 3 && !strcmp(argv[3], "keys");
 	const char* shot = NULL;
 	unsigned long shotFrame = 300;
@@ -111,7 +117,45 @@ int main(int argc, char** argv) {
 		}
 		core->runFrame(core);
 
+		/* MCORE_AUD=<path>: FIFO ground truth. Per frame with movement:
+		 * f32 fW32 fR32 then (fW - lastFW) entry low bytes (DMA pushes).
+		 * Entries are the cccc words the ROM wrote: byte-exact view of
+		 * what the DAC receives, immune to mixer resampling. */
+		{
+			static FILE* aud = NULL;
+			static int lastFW = -1, lastFR = -1;
+			if (!aud && getenv("MCORE_AUD")) {
+				aud = fopen(getenv("MCORE_AUD"), "wb");
+				lastFW = gba->audio.chA.fifoWrite;
+				lastFR = gba->audio.chA.fifoRead;
+			}
+			if (aud) {
+				int fw = gba->audio.chA.fifoWrite, fr = gba->audio.chA.fifoRead;
+				if (fw != lastFW || fr != lastFR) {
+					int n = (fw - lastFW) & 15;
+					unsigned hdr[5] = { f, (unsigned)fw, (unsigned)fr,
+					                    (unsigned)((fw - lastFW) & 15), 0 };
+					hdr[4] = 0;
+					fwrite(hdr, 4, 5, aud);
+					for (int i = 1; i <= n; ++i) {
+						uint32_t e = gba->audio.chA.fifo[(lastFW + i) & 15];
+						fwrite(&e, 4, 1, aud);
+					}
+				}
+				lastFW = fw;
+				lastFR = fr;
+			}
+		}
+
 		if ((f % 600) == 0) {
+			{
+				unsigned char* dl = (unsigned char*) gba->memory.wram + 0x3F800;
+				const uint16_t* io16 = (const uint16_t*) gba->memory.io;
+				if (dl[1500] || io16[0x0BA/2])
+					fprintf(stderr, "[live600] f=%lu %.40s | DMA1 SAD=%08x LEN=%04x CNT=%04x TIM0CNT=%04x\n",
+					        f, dl + 1500, io16[0x0B0/2] | (io16[0x0B2/2] << 16),
+					        io16[0x0B4/2] | (io16[0x0B6/2] << 16), io16[0x0BA/2], io16[0x082/2]);
+			}
 			char mm[1501];
 			memcpy(mm, (uint8_t*) gba->memory.wram + 0x3F800, 1500);
 			mm[1500] = 0;

@@ -61,16 +61,22 @@ blobs:
 	done
 
 # vendored sources keep their own object paths per file name
-build/%.o: ../../src/%.c | $(BUILD)
+
+# Rebuild every object when CFLAGS_EXTRA changes (probe/autotest swaps
+# otherwise silently reuse stale objects -- measured, cost hours).
+CFLAGS_STAMP = $(BUILD)/.cflags.$(shell printf '%s' '$(CFLAGS_EXTRA)' | cksum | cut -d' ' -f1)
+$(CFLAGS_STAMP): | $(BUILD)
+	@rm -f $(BUILD)/.cflags.* ; touch $@
+build/%.o: ../../src/%.c | $(BUILD) $(CFLAGS_STAMP)
 	$(CC) $(CFLAGS) -c $< -o $@
 
-build/%.o: %.c | $(BUILD)
+build/%.o: %.c | $(BUILD) $(CFLAGS_STAMP)
 	$(CC) $(CFLAGS) -c $< -o $@
 
-build/%.o: data/%.c | $(BUILD)
+build/%.o: data/%.c | $(BUILD) $(CFLAGS_STAMP)
 	$(CC) $(CFLAGS) -c $< -o $@
 
-build/crt0.o: crt0.S | $(BUILD)
+build/crt0.o: crt0.S | $(BUILD) $(CFLAGS_STAMP)
 	$(CC) $(ASFLAGS) -c $< -o $@
 
 $(BUILD):

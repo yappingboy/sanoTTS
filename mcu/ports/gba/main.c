@@ -79,6 +79,13 @@ static char *fmt_u(char *p, unsigned v) {
 	return p;
 }
 
+static char *fmt_hex(char *p, unsigned v) {
+	static const char H[] = "0123456789abcdef";
+	for (int i = 7; i >= 0; i--) *p++ = H[(v >> (4 * i)) & 0xF];
+	*p = 0;
+	return p;
+}
+
 static char *fmt_f3(char *p, double v) { /* 3 decimals, non-negative */
 	unsigned h = (unsigned)(v * 1000.0 + 0.5);
 	p = fmt_u(p, h / 1000);
@@ -122,7 +129,7 @@ static int pcm_cb(const float *pcm, int n, void *user) {
 		memcpy(dbgb + 1500, b, (size_t)(q - b) + 1);
 	}
 #endif
-	snd_write_float(pcm, n);
+	snd_render_write(pcm, n);
 	return 0;
 }
 
@@ -133,7 +140,7 @@ static int pcm_cb(const float *pcm, int n, void *user) {
 __attribute__((section(".iwram")))
 void irq_handler(unsigned if_eif) {
 	unsigned if16 = if_eif & 0xFFFFu;
-	if (if16 & IRQ_DMA1) snd_irq();
+	if (if16 & IRQ_DMA1) snd_dma_irq();
 	if (if16 & IRQ_TIMER1) snt_port_timer1_irq();
 }
 
@@ -188,7 +195,7 @@ static void run_row(int sel, int golden) {
 	corr_ref = golden ? r.ref : 0;
 	s_xx = s_xy = s_yy = 0.0;
 	s_n = 0;
-	snd_reset();
+	snd_render_reset();
 
 	snt_nano_config cfg;
 	cfg.front_blob = snt_rom_front;
@@ -216,7 +223,33 @@ static void run_row(int sel, int golden) {
 		return;
 	}
 
-	snd_flush();
+	if (snd_overflow()) {
+		ui_text(0, 3, UI_RED, "ROW TOO LONG");
+		dbg_line("err=overflow");
+		dbg_line("SNTDONE");
+		return;
+	}
+	snd_play_all();
+	{
+		extern unsigned snd_dbg_chunks(void);
+		extern unsigned snd_dbg_content(unsigned *, unsigned *);
+		unsigned sram0, nibs;
+		unsigned ws = snd_dbg_content(&sram0, &nibs);
+		char dl[48];
+		char *q = dl;
+		*q++ = 'd'; *q++ = 'm'; *q++ = 'a'; *q++ = '=';
+		q = fmt_u(q, snd_dbg_chunks());
+		*q++ = '/';
+		q = fmt_u(q, snd_consumed());
+		*q++ = '/';
+		q = fmt_hex(q, ws);
+		*q++ = '/';
+		q = fmt_hex(q, sram0);
+		*q++ = '/';
+		q = fmt_u(q, nibs);
+		*q = 0;
+		dbg_line(dl);
+	}
 
 	double corr = 0.0;
 	int pass = 0;
@@ -280,8 +313,11 @@ int main(void) {
 	ui_init();
 	snd_init();
 	snt_port_clock_start();
-	REG_IE = IRQ_DMA1 | IRQ_TIMER1;
+	REG_IE = IRQ_TIMER1 | IRQ_DMA1;
 	REG_IME = 1;
+#ifdef SNT_GBA_PROBE
+	{ extern void snd_probe_run(void); snd_probe_run(); }
+#endif
 
 #ifdef SNT_GBA_AUTOTEST
 	/* CI build: no input needed; headless harness scrapes the debug mirror */

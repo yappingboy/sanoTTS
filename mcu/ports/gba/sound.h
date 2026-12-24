@@ -1,35 +1,50 @@
 /* SPDX-License-Identifier: MIT
  * Copyright (c) 2026 Ampixa
  *
- * sound.h -- 8-bit FIFO streamer for the GBA port.
+ * sound.h -- render-then-playback audio for the GBA port.
  *
- * The engine accepts the runtime's float PCM at 24 kHz, resamples it to the
- * DAC's fixed 32768 Hz (timer0-clocked FIFO A) by linear interpolation, and
- * streams it through a double-buffered DMA chain. Underruns play silence
- * instead of glitching: a pre-filled 0x80 block keeps the FIFO fed whenever
- * no ready block exists -- on this machine synthesis is slower than playback,
- * so speech emerges in bursts separated by silence, which is honest.
+ * E12-nano synthesizes ~180x slower than real time under mCore (which is
+ * also what desktop mGBA runs -- there is no GBA JIT). A stream-from-model
+ * design therefore underruns the FIFO ~180:1 and the speaker pumps silence:
+ * the "angry bees" build. The honest architecture for this target (the same
+ * class the repo assigns the ESP32-C3: offline/near-real-time) is:
+ *
+ *   render the whole utterance  ->  mu-law nibble buffer in cart SRAM
+ *   then playback               ->  nibbles expanded into ping-pong IWRAM
+ *                                   word buffers, FIFO-mode DMA1 pushed
+ *                                   4 words per timer0 pop (the transport
+ *                                   truth of mCore AND GBATEK; see
+ *                                   sound.c header for the evidence).
+ *
+ * Buffer math: 32 KiB SRAM @ 8 kHz mu-law = 8.2 s cap; longest fixture row
+ * is 6.70 s (26.8 KiB) -- every row fits with 20% margin. Playback rate is
+ * exactly 8000.6 Hz (timer0 reload 2097).
  */
 #ifndef SOUND_H
 #define SOUND_H
 
 void snd_init(void);
 
-/* Reset stream/resampler state after snd_init(); call before each utterance. */
-void snd_reset(void);
+/* Reset render state + write pointer; call before each utterance. */
+void snd_render_reset(void);
 
-/* Convert n float samples (-1..1, 24 kHz) to 8-bit @32768 Hz and enqueue.
- * Blocks only when both DMA buffers are busy (playback drains fast). */
-void snd_write_float(const float *in, int n);
+/* Consume n float samples (-1..1, 24 kHz): FIR [1,2,1]/4 decimation to
+ * 8 kHz, G.711 mu-law, packed as nibbles into the SRAM buffer. Never
+ * blocks; sets the overflow flag if the row does not fit. */
+void snd_render_write(const float *in, int n);
 
-/* Pad the tail block with silence, arm it, and wait until every sample has
- * actually been popped by the DAC. */
-void snd_flush(void);
+/* Nonzero if the utterance exceeded the buffer (row too long). */
+int snd_overflow(void);
 
-/* Output samples (32768/s) popped since snd_reset(); for UI and CI. */
+/* Decode the buffer and play every sample; returns only after the DAC has
+ * popped the final byte. */
+void snd_play_all(void);
+
+/* Playback bytes popped by the DAC since snd_render_reset(). */
 unsigned snd_consumed(void);
 
-/* DMA3 IRQ: block-boundary swap. Called from the crt0 dispatcher. */
-void snd_irq(void);
+/* DMA1 chunk IRQ: 64 playback samples reached the FIFO. Called from the
+ * crt0 dispatcher. */
+void snd_dma_irq(void);
 
 #endif /* SOUND_H */
