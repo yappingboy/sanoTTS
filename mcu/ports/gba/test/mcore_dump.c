@@ -19,6 +19,7 @@
 #include <mgba/internal/gba/video.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 #include <mgba/core/core.h>
 #include <mgba/core/blip_buf.h>
 #include <mgba-util/vfs.h>
@@ -103,7 +104,8 @@ int main(int argc, char** argv) {
 			if (f >= 60 && f < 75) k = K_RIGHT;
 			else if (f >= 90 && f < 105) k = K_LEFT;
 			else if (f >= 120 && f < 135) k = K_START;
-			else if (phase == 2 && prodStart && f >= prodStart && f < prodStart + 15) k = K_SELECT;
+			else if (phase == 2 && prodStart && !prodSawClear && f >= prodStart
+			         && (f - prodStart) % 60 < 20) k = K_SELECT; /* burst until the window blanks: a single 15-frame poke races the ROM's key-release loop */
 			gba->keysActive = k;
 			if (f == 135) phase = 1; /* START consumed; golden run underway */
 		}
@@ -137,7 +139,7 @@ int main(int argc, char** argv) {
 				}
 			}
 		}
-		if (shot && f == shotFrame) {
+		if (shot && f >= shotFrame) { /* >=: the doneShot handoff lands one frame before this check */
 			struct GBA* gv = (struct GBA*) core->board;
 			FILE* fp = fopen(shot, "wb");
 			if (fp) {
@@ -212,11 +214,11 @@ fprintf(stderr, "[pal] %04x %04x %04x\n", gv->video.palette[0],
 				done = 1;
 			}
 		}
+		if (keys && doneShot && f >= doneShot) { shotFrame = f; done = 0; doneShot = 0; keys = 0; }
 		if (done) {
 			if (shot && keys && !doneShot && f + 45 <= maxFrames) { doneShot = f + 45; }
-			else break;
+			else if (!doneShot) { break; } /* keep coasting while the shot is pending */
 		}
-		if (keys && doneShot && f == doneShot) { shotFrame = f; done = 0; doneShot = 0; keys = 0; }
 		drain(core);
 	}
 	{
@@ -225,9 +227,9 @@ fprintf(stderr, "[pal] %04x %04x %04x\n", gv->video.palette[0],
 	}
 	printf("AUDUMP frames=%lu out=%llu energy=%llu nz=%llu maxabs=%d done=%d\n",
 	       f, framesOut, energy, nz, maxabs, done);
-
-	core->unloadROM(core);
-	core->deinit(core);
-	mCoreConfigDeinit(&core->config);
-	return done == 1 || done == 2 ? 0 : 1;
+	fflush(stdout);
+	fflush(stderr);
+	/* mCore 0.10.5 teardown faults after a mid-run shot on this build;
+	 * nothing here needs destructors -- the OS reclaims the lot. */
+	_exit(done == 1 || done == 2 ? 0 : 1);
 }
