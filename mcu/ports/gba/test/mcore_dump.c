@@ -22,12 +22,22 @@
  * patching required.
  *
  * Optional env: MCORE_PROF=1 -- poor-man's GBA-side profiler. Samples the
- * ARM core's PC once per emulated frame into 512-byte buckets and prints
- * `[prof] <pc> <count>` lines at exit; resolve with nm offline. Interpreter
- * sampling counts INSTRUCTIONS-in-flight, not cycles, so treat it as an
- * instruction-mix share (ROM-wait-state cost sits on top of it). Used to
- * find out where 2300x-realtime render time actually goes -- the host
- * stage profile cannot answer that: the host has a hardware FPU.
+ * ARM core's PC once per emulated frame into 16-byte buckets and prints
+ * `[prof] <region> <pc> <count>` lines at exit; resolve with nm offline.
+ * Interpreter sampling counts INSTRUCTIONS-IN-FLIGHT, not cycles, so treat
+ * it as an instruction-mix share (ROM wait-state cost sits on top of it).
+ * Two measurement traps, both hit for real on this port:
+ *   1. mCore returns from runFrame right after servicing a pending IRQ, so
+ *      the PC at the sampling instant lands in the ROM's IRQ ENTRY STUB far
+ *      more often than its runtime share (20.9% of samples here, all inside
+ *      ~76 unsized bytes at 0x03000690). Drop that range and renormalize --
+ *      those samples belong to whatever the IRQ interrupted.
+ *   2. Profile the path you SHIP: the autotest/golden variants accumulate
+ *      the correlation gate in double per sample, which first appeared as
+ *      "pcm_cb is 31% of the render". MCORE_PROF=2 samples the production
+ *      render only.
+ * Used to find out where 1000x-realtime render time actually goes -- the
+ * host stage profile cannot answer that: the host has a hardware FPU.
  */
 #include <stdio.h>
 #include <stdlib.h>
@@ -57,16 +67,16 @@ static FILE* pcmDumpR = NULL; /* MCORE_PCMR: right-channel twin */
  * Separate arrays on purpose: a shared (addr & mask) index aliases ROM with
  * EWRAM/IWRAM (they all have zero bits 22:0), and the first attempt walked
  * off the end of a single flat array and smashed the heap. */
-static unsigned* g_hist;            /* ROM: 0x08000000 + 16 MB */
-static unsigned g_ramHist[2][512];  /* [0] EWRAM 256 KB, [1] IWRAM 32 KB */
+static unsigned* g_hist;            /* ROM: 0x08000000 + 16 MB, 16 B buckets */
+static unsigned g_ramHist[2][2048]; /* [0] EWRAM 32 KB, [1] IWRAM 32 KB, 16 B */
 static unsigned long g_histN, g_histOther;
 static int profPhase2;
 
 static void profSample(unsigned pc) {
 	++g_histN;
-	if (pc - 0x08000000u < 0x01000000u) g_hist[(pc - 0x08000000u) >> 9]++;
-	else if (pc - 0x02000000u < 0x00040000u) g_ramHist[0][(pc - 0x02000000u) >> 9]++;
-	else if (pc - 0x03000000u < 0x00008000u) g_ramHist[1][(pc - 0x03000000u) >> 9]++;
+	if (pc - 0x08000000u < 0x01000000u) g_hist[(pc - 0x08000000u) >> 4]++;
+	else if (pc - 0x02000000u < 0x00008000u) g_ramHist[0][(pc - 0x02000000u) >> 4]++;
+	else if (pc - 0x03000000u < 0x00008000u) g_ramHist[1][(pc - 0x03000000u) >> 4]++;
 	else ++g_histOther; /* HLE BIOS, VRAM code, or an illegal fetch */
 }
 
@@ -132,7 +142,7 @@ int main(int argc, char** argv) {
 		const char* pd2 = getenv("MCORE_PCMR");
 		if (pd2 && pd2[0]) pcmDumpR = fopen(pd2, "wb");
 		const char* pf = getenv("MCORE_PROF");
-		if (pf && pf[0]) { g_hist = calloc(32768, sizeof *g_hist);
+		if (pf && pf[0]) { g_hist = calloc(1u << 20, sizeof *g_hist);
 			profPhase2 = (pf[0] == '2'); }
 	}
 	int keys = argc > 3 && !strcmp(argv[3], "keys");
@@ -263,13 +273,13 @@ int main(int argc, char** argv) {
 	       f, framesOut, energy, nz, maxabs, done);
 	if (g_hist) {
 		fprintf(stderr, "[prof] samples=%lu other=%lu\n", g_histN, g_histOther);
-		for (unsigned i = 0; i < 32768; ++i)
-			if (g_hist[i]) fprintf(stderr, "[prof] rom %08x %u\n", 0x08000000u + (i << 9), g_hist[i]);
+		for (unsigned i = 0; i < (1u << 20); ++i)
+			if (g_hist[i]) fprintf(stderr, "[prof] rom %08x %u\n", 0x08000000u + (i << 4), g_hist[i]);
 		for (int r = 0; r < 2; ++r)
-			for (unsigned i = 0; i < 512; ++i)
+			for (unsigned i = 0; i < 2048; ++i)
 				if (g_ramHist[r][i])
 					fprintf(stderr, "[prof] %s %08x %u\n", r ? "iwram" : "ewram",
-					        (r ? 0x03000000u : 0x02000000u) + (i << 9), g_ramHist[r][i]);
+					        (r ? 0x03000000u : 0x02000000u) + (i << 4), g_ramHist[r][i]);
 	}
 	fflush(stdout);
 	fflush(stderr);

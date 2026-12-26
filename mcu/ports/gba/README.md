@@ -100,7 +100,8 @@ Boot, then: **D-pad** selects phrase row (0-7), **START** runs the golden
 gate (teacher-forced durations + on-device correlation readout), **SELECT**
 runs production mode (model-predicted durations -- what an end user hears).
 The screen shows `synth...` while the row renders -- minutes, not seconds
-(see Known limits) -- then the utterance plays from the rendered buffer.
+(7-8 minutes per row; see Render cost) -- then the utterance plays from the
+rendered buffer.
 On mGBA: enable audio. The default build's transport is emulator-shaped
 (four consecutive signed samples per FIFO word) and plays byte-exact at
 8000.58 Hz -- the pushed byte stream is bit-identical to the golden
@@ -235,6 +236,61 @@ mode) and the same single-arm monotonic DMA. The default build is what
 ships as `sano_tts.gba`: the quick-play demo that sounds correct in
 mGBA/mCore is the point; the HW replica exists for the flash cart.
 
+
+## Render cost (measured, and what moved it)
+
+The host renders the same row in 34 ms; the GBA needs minutes -- roughly
+1000x realtime, so this is a machine problem, not an algorithm problem, and
+the host stage profile confirms no stage dominates (head 23%, trunk 17%,
+acoustic 17%, iFFT 14%). Row 0 on mCore, `dur=` from the ROM's own HUD:
+
+| change | dur | x RT |
+|---|---|---|
+| baseline | 1016.5 s | 2302 |
+| matvec kernels actually in IWRAM + cartridge prefetch on | 866.2 s | 1961 |
+| soft-float helpers out of ROM | **453.8 s** | **1028** |
+
+Both fixes were bugs wearing a disguise:
+
+- **The IWRAM kernel lift never worked.** `gba.ld` matched only `.text`
+  while the build is `-ffunction-sections` (every function lives in
+  `.text.NAME`), *and* ld hands an input section to the FIRST output
+  section whose pattern matches -- so a rule placed after the `.text`
+  catch-all is dead code whatever it matches. The inner MAC loop fetched
+  every instruction from cartridge ROM for the whole life of this port,
+  under a comment claiming the lift was in place. Fix: `EXCLUDE_FILE` in
+  the catch-all plus `.text.*` in the rule; verified with `nm`, not hope.
+- **Prefetch was never enabled.** crt0 stored `0x4D00` next to a comment
+  saying "prefetch on": bit 6 was clear, so sequential int8 weight rows
+  paid a cartridge access per byte. Now `0x4F00`.
+- **Every float operation paid a ROM prefetch miss.** 344 of the 405 call
+  sites in the hot frame functions are `__aeabi_*` soft-float helpers, and
+  libgcc was XIP. `Makefile.gba` now `ar x`-extracts the single-precision
+  members and links them as plain objects (so ld never pulls the archive
+  copies) and `gba.ld` parks them in IWRAM -- same machine code, so the
+  rounding is bit-identical and the gate stays at `c=0.988`.
+
+Corrected production-render profile (21.4k samples, `MCORE_PROF=2`, the
+IRQ-entry sampling point excluded -- see `test/mcore_dump.c`): 62% model +
+port code spread thin (`synthesize` 11.3%, `snt_matvec_s8` 11.2%,
+`rb_conv0_range` 10.5%, LayerNorm 5.2%), **35.6% soft-float helpers and
+long-branch veneers** (biggest single item: the int->float conversion core
+at 13.6%), 2.4% libm `sin/cos` reached from the seeded noise generator.
+
+What is left, and why it is not free:
+
+- Lifting the runtime *code* out of ROM (would also kill the ~3% of
+  long-branch veneers: ROM and IWRAM are 80 MB apart, outside ARM `BL`
+  range, so ROM callers thunk through a veneer per helper call). Blocked
+  on RAM: EWRAM ends at `0x0203F640` against the DBG window at
+  `0x0203F800` -- 448 B free, the lift needs ~20 KB. The word-copy in
+  crt0 and the `__ewram_code_*` symbols stay wired (empty section copies
+  nothing) for the day the arena shrinks; peak is 171,008 B, pinned by
+  the host bench (`snt_nano_bench` prints `arena=` per row).
+- Replacing the int->float conversion core, or the `double`-interned
+  `sinf/cosf` in `normal_fill_16`: both need a numerics decision, because
+  the noise generator is validated against ATen's `torch.randn` stream and
+  the golden gate is the contract.
 
 ## The IRQ return contract (learned the hard way)
 
