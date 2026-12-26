@@ -334,7 +334,59 @@ static void expand_nibs(unsigned i0, unsigned n, unsigned *dst) {
  * pointer). Fired at play start and after every staged half. */
 void (*snd_play_hook)(unsigned done, unsigned total);
 
+/* PCM8 quick-play path: pre-quantization signed bytes stream straight
+ * to the FIFO -- the mu-law codec (16 levels, ~14 dB SNR on the baked
+ * row -- measured by tools/gba_bake_quick_pcm.py) is skipped entirely.
+ * Emulator transport: the array (4-aligned, 16 zero bytes padded) IS
+ * the little-endian word stream, so DMA sources it from ROM XIP -- no
+ * staging, no SRAM. HW transport expands to cccc in the stream buffer
+ * (4 bytes/sample at the 32768 B/s drain costs the same either way;
+ * bit depth does not). */
+static const unsigned char *pcm_ptr;
+static unsigned pcm_n;
+
+void snd_load_pcm(const unsigned char *p, unsigned n) {
+	pcm_ptr = p;
+	pcm_n = n;
+	pb_wp = 0; /* SRAM nibbles disowned until the next render */
+}
+
+static void snd_play_pcm(void) {
+	unsigned n = pcm_n;
+	REG_TM0CNT_H = TM_ENABLE | TM_PRESC_1 | TM_IRQ; /* progress clock ON */
+#ifdef SNT_GBA_HW_MODE
+	if (!sbuf || n + 16u > sbuf_words || n + 16u >= 0x10000u) { pcm_n = 0; return; }
+	unsigned *dst = sbuf;
+	for (unsigned i = 0; i < n; i++)
+		dst[i] = (unsigned)pcm_ptr[i] * 0x01010101u;
+	for (unsigned i = n; i < n + 16u; i++) dst[i] = 0;
+	const unsigned char *src = (const unsigned char *)sbuf;
+	unsigned words = n + 16u;
+#else
+	const unsigned char *src = pcm_ptr; /* ROM XIP: bytes ARE the words */
+	unsigned words = (n + 16u) >> 2;
+#endif
+	REG_DMA1CNT = 0;
+	REG_DMA1SAD = (unsigned)src;
+	REG_DMA1DAM = 0x040000A0u;
+	REG_DMA1CNT = DMA_ENABLE | DMA_REPEAT | DMA_32BIT |
+	              DMA_START_SPECIAL | (1u << 21) | words; /* one arm, full count */
+	unsigned base = snd_t0_ticks;
+	if (snd_play_hook) snd_play_hook(0, n);
+	unsigned hud = 0;
+	while (snd_t0_ticks - base < n * SAMPLE_TICKS) {
+		unsigned d = (snd_t0_ticks - base) / SAMPLE_TICKS;
+		if (d >= hud + 2048u) { hud = d; if (snd_play_hook) snd_play_hook(d, n); }
+	}
+	REG_DMA1CNT = 0;
+	REG_TM0CNT_H = TM_ENABLE | TM_PRESC_1; /* progress clock OFF */
+	snd_consumed_v += n;
+	if (snd_play_hook) snd_play_hook(n, n);
+	pcm_n = 0;
+}
+
 void snd_play_all(void) {
+	if (pcm_n) { snd_play_pcm(); return; }
 	unsigned nibs = pb_wp;
 	if (!nibs) return;
 	REG_TM0CNT_H = TM_ENABLE | TM_PRESC_1 | TM_IRQ; /* progress clock ON */

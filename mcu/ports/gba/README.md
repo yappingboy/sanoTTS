@@ -308,15 +308,19 @@ true, verified against the mGBA 0.10.5 core via framebuffer capture:
   function pointers (BX, no BL range limit), same trick as the IRQ
   stubs.
 - **Baked-audio quick play (R)**: golden row 0 is also rendered *into
-  the ROM* at build time (`data/quick_nibbles.c`, produced by the
-  offline mirror of the render chain -- bit-identical bytes to a
-  golden-gate run). Press **R** at the menu and the phrase plays in
-  about one second of device time: no synth, no waiting. This exists
-  because the E12 render is ~13 minutes of *GBA time* (RTF ~180 is a
-  property of the 16.78 MHz machine and the model, not of the
-  emulator); a handheld at 1x GBA speed would make you watch a
-  progress bar for homework. Quick play makes the audio chain
-  judgeable anywhere in seconds.
+  the ROM* at build time -- as **PCM8** (`data/quick_pcm.c`, produced by
+  `tools/gba_bake_quick_pcm.py`, an offline mirror of the render chain
+  whose nibble output is verified byte-exact against `quick_nibbles.c`).
+  Quick play skips the mu-law codec entirely: the DMA streams pre-
+  quantization signed bytes straight from ROM XIP (emu transport: the
+  4-aligned padded array IS the word stream -- zero staging, zero SRAM).
+  Why: this utterance peaks at 0.62 FS and 4-bit mu-law gives it
+  **13.8 dB SNR** (measured) -- audible codec crunch on exactly the
+  quiet speech people noticed as "compressed". PCM8 recovers 1.8 s of
+  low-level content the quantizer had zeroed. The nibble path remains
+  production's format -- runtime rendering needs 32 KiB to hold 8 s,
+  which PCM8 (4.1 s) cannot. Press **R** at the menu and the phrase
+  plays in about one second of device time: no synth, no waiting.
 - **Real-time factor**: ~180x slower than real time under mCore on a
   desktop CPU -- and no GBA JIT exists anywhere, so that is the class of
   target, not a bug in this port. A 4.4 s utterance takes ~17 minutes to
@@ -339,8 +343,14 @@ true, verified against the mGBA 0.10.5 core via framebuffer capture:
   SRAM buffer needs a real save map:
   mCore auto-defects 32 KiB SRAM on first access, and the ROM carries an
   `SRAM PASSWORD` string because flash carts string-scan for exactly that.
-- **4-bit audio**: 8 kHz companded mu-law nibbles. 16-bit would sound
-  better and cannot fit 8 s of utterance in 32 KiB. GBA-class, labeled.
+- **4-bit audio (production path only)**: 8 kHz companded mu-law
+  nibbles -- 13.8 dB SNR on baked speech (measured, see quick play).
+  Quick play is PCM8 from ROM; production stays 4-bit because 8-bit
+  would halve the 8.2 s utterance budget in the 32 KiB save. A 4-bit
+  ADPCM (software encode/decode, no hardware ADPCM -- its `>>7` drift
+  bug is a separate saga) is the upgrade path if production quality
+  ever matters more than length. 16-bit would sound better and cannot
+  fit 8 s of utterance in 32 KiB. GBA-class, labeled.
 - The autotest ROM (`-DSNT_GBA_AUTOTEST`) is 1 MB and runs row 0 only --
   sized for CI wall-clock.
 - `SOUNDBIAS`/`SOUNDCNT_H` readback quirks in mGBA 0.10.5 are ignored by the

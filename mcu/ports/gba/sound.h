@@ -47,6 +47,7 @@ unsigned snd_consumed(void);
  * produced by snd_render_write's packing (even sample -> low nibble).
  * Returns the nibble count staged, 0 on oversize. */
 unsigned snd_load_nibbles(const unsigned char *src, unsigned nbytes);
+void snd_load_pcm(const unsigned char *p, unsigned n);
 
 /* DMA1 chunk IRQ: 64 playback samples reached the FIFO. Called from the
  * crt0 dispatcher. */

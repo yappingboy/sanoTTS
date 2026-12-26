@@ -240,10 +240,13 @@ static void draw_menu(int sel) {
 static void run_quick(void) {
 	dbg_reset();
 	ui_cls();
-	ui_text(0, 0, UI_WHITE, "QUICK PLAY (BAKED)");
+	ui_text(0, 0, UI_WHITE, "QUICK PLAY (PCM8)");
 	ui_text(0, 2, UI_WHITE, "play ");
 	{
-		unsigned n = snd_load_nibbles(quick_nibbles, QUICK_NIB_BYTES);
+		/* 8-bit XIP stream: the baked utterance before its mu-law
+		 * quantizer -- 255 levels where the nibble path has 16. */
+		snd_load_pcm(quick_pcm, QUICK_PCM_SAMPLES);
+		unsigned n = QUICK_PCM_SAMPLES;
 		char ln[32];
 		char *p = ln;
 		*p++ = 'n'; *p++ = '=';

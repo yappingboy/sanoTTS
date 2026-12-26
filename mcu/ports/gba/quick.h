@@ -13,4 +13,14 @@
 
 extern const unsigned char quick_nibbles[QUICK_NIB_BYTES];
 
+/* The same utterance PRE mu-law quantization: 8-bit signed FIFO bytes,
+ * DMA-streamable from ROM XIP as-is (16 silence bytes appended). The
+ * nibble path costs ~14 dB of SNR on this content (measured by the
+ * bake tool) -- audible codec crunch. PCM8 quick play skips ENC/DEC:
+ * 16 steps vs 255. */
+#define QUICK_PCM_SAMPLES 35328u
+#define QUICK_PCM_BYTES   (QUICK_PCM_SAMPLES + 16u)
+
+extern const unsigned char quick_pcm[QUICK_PCM_BYTES] __attribute__((aligned(4)));
+
 #endif
