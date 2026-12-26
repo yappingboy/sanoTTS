@@ -10,7 +10,8 @@
  *     with logo checking enabled would reject the cart -- see README)
  *   - 0x00C0..0x00DF: exception vector stubs the BIOS copies to 0x03000000;
  *     we immediately overwrite them with the real table below
- *   - copies .data (globals) and .iwram (hot code: kernels + soft-float)
+ *   - copies .data (globals), .iwram (hot code: kernels + soft-float) and
+ *     .ewram_code (the snt_nano runtime) from ROM into RAM before main
  *     from ROM into IWRAM, clears .bss, installs vectors, sets conservative
  *     gamepak wait states with prefetch, jumps to main.
  */
@@ -100,6 +101,19 @@ reset:
 	strb	r3, [r1], #1
 	b	3b
 4:
+	/* copy .ewram_code (the inference runtime, see gba.ld): ROM -> EWRAM.
+	 * Word loop: this is ~20 KB and the whole point is not stalling on
+	 * it -- a boot-time copy that itself pays prefetch-miss ROM fetches
+	 * per byte would be a bad joke. LMA chains right after .iwram. */
+	ldr	r0, =__ewram_code_lma
+	ldr	r1, =__ewram_code_start
+	ldr	r2, =__ewram_code_end
+7:	cmp	r1, r2
+	bhs	8f
+	ldr	r3, [r0], #4
+	str	r3, [r1], #4
+	b	7b
+8:
 	/* clear .bss (IWRAM) */
 	ldr	r1, =__bss_start
 	ldr	r2, =__bss_end
@@ -132,10 +146,15 @@ reset:
 	ldr	r1, =0x03007FFC		/* note: SYS stack top stays below this */
 	str	r0, [r1]
 
-	/* wait states: conservative + prefetch on. NS=1 (2S 1N), SROM=2,
-	 * prefetch: safe for any 32MHz 32Mbit-equivalent flash cart. */
+	/* wait states: NS=1 (2S 1N), SROM=2, prefetch ON. Prefetch is the
+	 * whole ballgame for XIP weight reads: the matvec loop streams the
+	 * int8 rows sequentially, and with prefetch armed a 32-bit ROM line
+	 * costs one access instead of two+ (miss penalty only on jumps).
+	 * Safe for any 32MHz 32Mbit-equivalent flash cart. (This store used
+	 * to be 0x4D00 while the comment claimed prefetch -- bit 6 was
+	 * never actually set.) */
 	ldr	r0, =0x04000204
-	ldr	r1, =0x4D00
+	ldr	r1, =0x4F00
 	strh	r1, [r0]
 
 	/* unmask CPSR.I (MSR form); REG_IME still gates interrupts until the

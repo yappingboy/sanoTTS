@@ -54,7 +54,10 @@ static const row_t rows[8] = {
 };
 
 #define ARENA_BYTES (170 * 1024) /* host-measured peak 171,008 B + margin;
-	                              * EWRAM is full to ~448 bytes of slack */
+	                              * EWRAM ends at 0x0203F640 against the DBG
+	                              * window at 0x0203F800: 448 B of slack, so
+	                              * the .ewram_code runtime lift is
+	                              * budget-rejected (it needs ~20 KB). */
 static unsigned char arena[ARENA_BYTES]
 	__attribute__((section(".ewram"), aligned(32)));
 

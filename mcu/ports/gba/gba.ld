@@ -28,7 +28,17 @@ SECTIONS {
 	.text : {
 		*(.romhead)            /* 0x00 branch + 0xC0 vector stubs */
 		KEEP(*(.romhead))
-		*(.text .text.*)
+		/* EXCLUDE_FILE is load-bearing, not cosmetic: ld assigns input
+		 * sections to the FIRST output section whose pattern matches,
+		 * so this catch-all must not name the objects the .iwram /
+		 * .ewram_code rules below lift into RAM. (The .text.NAME
+		 * spellings come from -ffunction-sections; matching only
+		 * ".text" there lifted nothing -- the matvec ran XIP from ROM
+		 * for the entire life of this port. Caught with nm.) */
+		EXCLUDE_FILE (*snt_kernels_ref.o *snt_nano.o \
+		              *_arm_mulsf3.o *_arm_addsubsf3.o *_arm_muldivsf3.o \
+		              *_arm_cmpsf2.o *_arm_negsf2.o *_arm_fixsfsi.o \
+		              *_arm_fixunssfsi.o *_arm_unordsf2.o) *(.text .text.*)
 	} >ROM
 
 	.rodata : ALIGN(4) {
@@ -45,17 +55,43 @@ SECTIONS {
 
 	/* hot code: DMA block swap, IRQ path, reference matvec kernels.
 	 * Copied to IWRAM by crt0; the kernels object is pulled in by name
-	 * because we cannot annotate a vendored repo file. */
+	 * because we cannot annotate a vendored repo file. Pair with the
+	 * EXCLUDE_FILE in .text above, and NOTE the .text.* spellings --
+	 * -ffunction-sections means plain ".text" matches nothing there. */
 	.iwram : AT(LOADADDR(.vectors) + SIZEOF(.vectors)) ALIGN(4) {
 		__iwram_start = .;
 		*(.iwram .iwram.*)
-		*snt_kernels_ref.o(.text .text.*)
+		*snt_kernels_ref.o(.text .text.* .rodata .rodata.*)
+		/* soft-float helpers, extracted from libgcc by Makefile.gba: the
+		 * frame loop calls one per float OPERATION, so the ROM prefetch
+		 * miss at helper entry was paid thousands of times per frame.
+		 * Relocation only -- identical code, identical rounding. */
+		*_arm_mulsf3.o(.text .text.*)
+		*_arm_addsubsf3.o(.text .text.*)
+		*_arm_muldivsf3.o(.text .text.*)
+		*_arm_cmpsf2.o(.text .text.*)
+		*_arm_negsf2.o(.text .text.*)
+		*_arm_fixsfsi.o(.text .text.*)
+		*_arm_fixunssfsi.o(.text .text.*)
+		*_arm_unordsf2.o(.text .text.*)
 		. = ALIGN(4);
 		__iwram_end = .;
 	} >IWRAM
 
+	/* the inference runtime lift (ROM -> EWRAM at boot) is BUDGET-REJECTED:
+	 * arena peak 171,008 B + nano statics 83.5 K + stream buffer leave ~2.5 K
+	 * free, and even the single hottest function (.text.snt_nano_synthesize,
+	 * 17.4 K with switch tables) overflows. The word-copy in crt0 and the
+	 * __ewram_code_* symbols stay wired for the day the arena shrinks;
+	 * an empty section copies nothing. See README Known limits. */
+	.ewram_code : AT(LOADADDR(.iwram) + SIZEOF(.iwram)) ALIGN(4) {
+		__ewram_code_start = .;
+		. = ALIGN(4);
+		__ewram_code_end = .;
+	} >EWRAM
+
 	/* globals: copied to IWRAM by crt0 */
-	.data : AT(LOADADDR(.iwram) + SIZEOF(.iwram)) ALIGN(4) {
+	.data : AT(LOADADDR(.ewram_code) + SIZEOF(.ewram_code)) ALIGN(4) {
 		__data_start = .;
 		*(.data .data.*)
 		*(.got .got.plt)
@@ -87,6 +123,9 @@ SECTIONS {
 	ASSERT(__bss_end <= 0x03006800,
 	       "IWRAM overflow: .bss collides with mode stacks")
 
+	ASSERT(__ewram_code_end <= __ewram_bss_start,
+	       "EWRAM overflow: lifted runtime collides with arena/statics")
+
 	.dbg (NOLOAD) : ALIGN(4) {
 		*(.dbg .dbg.*)
 	} >DBG
@@ -97,6 +136,7 @@ SECTIONS {
 /* crt0 copy-source addresses (ROM-side of the IWRAM images) */
 __data_lma = LOADADDR(.data);
 __iwram_lma = LOADADDR(.iwram);
+__ewram_code_lma = LOADADDR(.ewram_code);
 
 /* stacks pinned at the top of IWRAM (crt0 initializes banked SPs).
  * The system stack stops 64 bytes below the top: 0x03007FFC is the HLE-BIOS

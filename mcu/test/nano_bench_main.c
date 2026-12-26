@@ -29,6 +29,7 @@
 #define NANO_SR 24000.0            /* the nano renders at 24 kHz */
 
 #ifdef SNT_NANO_PROF
+void snt_nano_prof_set(int on);
 void snt_nano_prof_reset(void);
 void snt_nano_prof_report(int frames, double audio_seconds);
 #endif
@@ -116,7 +117,7 @@ int main(int argc, char **argv) {
         for (int i = 0; i < reps; i++) {
             memset(&st, 0, sizeof st);
 #ifdef SNT_NANO_PROF
-            if (i == reps - 1) snt_nano_prof_reset();
+            if (i == reps - 1) { snt_nano_prof_set(1); snt_nano_prof_reset(); }
 #endif
             if (snt_nano_synthesize(&cfg, ids, n_ids, count_cb, NULL, &st) != 0) {
                 fprintf(stderr, "%s: synthesize failed\n", rows[r].row_id);
@@ -131,8 +132,8 @@ int main(int argc, char **argv) {
         double rtf = med / 1e6 / audio_s;
         if (rtf > worst_rtf) worst_rtf = rtf;
         if (rtf < best_rtf) best_rtf = rtf;
-        printf("%-14s %6d %9.4f %10.0f %10lld %10lld %9.5f\n", rows[r].row_id,
-               st.frames, audio_s, med, samples_us[0], samples_us[kept - 1], rtf);
+        printf("%-14s %6d %9.4f %10.0f %10lld %10lld %9.5f arena=%zu\n", rows[r].row_id,
+               st.frames, audio_s, med, samples_us[0], samples_us[kept - 1], rtf, st.arena_peak);
         total_med_us += med;
         total_audio_s += audio_s;
         total_frames += st.frames;
@@ -142,6 +143,7 @@ int main(int argc, char **argv) {
                    "# read the SHARES here, take absolute xRT from the non-PROF build)\n",
                    rows[r].row_id);
             snt_nano_prof_report(st.frames, audio_s);
+            snt_nano_prof_set(0); /* rows 1+ keep the unprofiled pace */
             printf("\n");
         }
 #endif

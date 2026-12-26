@@ -85,6 +85,31 @@ build/%.o: data/%.c $(CFLAGS_STAMP) | $(BUILD)
 build/crt0.o: crt0.S | $(BUILD) $(CFLAGS_STAMP)
 	$(CC) $(ASFLAGS) -c $< -o $@
 
+# ---- soft-float helpers: evicted from XIP ---------------------------------
+# The GBA has no FPU, so every float add/mul/compare in the frame loop is a
+# libgcc call -- and those helpers lived in cartridge ROM, paying a prefetch
+# miss on ENTRY TO EVERY fmul (344 of the 405 call sites in the hot frame
+# functions are soft-float). Extracting the single-precision members and
+# linking them as plain objects (so ld never pulls the archive copies) lets
+# gba.ld place them in IWRAM. Same machine code -> bit-identical audio.
+GCC_LIB   ?= $(shell $(CC) -print-file-name=libgcc.a)
+FLOATMEM   = _arm_mulsf3.o _arm_addsubsf3.o _arm_muldivsf3.o _arm_cmpsf2.o \
+             _arm_negsf2.o _arm_fixsfsi.o _arm_fixunssfsi.o _arm_unordsf2.o
+FLOATO     = $(addprefix build/gccf/,$(FLOATMEM))
+OBJS      += $(FLOATO)
+
+build/gccf:
+	@mkdir -p $@
+
+# one extraction produces all members; the empty per-object rule exists only
+# so the link prerequisite list is satisfiable without racing -j8
+build/gccf.stamp: | build/gccf
+	cd build/gccf && $(CROSS)ar x $(GCC_LIB) $(FLOATMEM)
+	@touch $@
+
+$(FLOATO): build/gccf.stamp
+	@:
+
 $(BUILD):
 	mkdir -p $(BUILD)
 

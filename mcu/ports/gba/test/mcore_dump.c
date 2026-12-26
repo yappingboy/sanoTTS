@@ -20,6 +20,14 @@
  * Optional env: MCORE_PCM / MCORE_PCMR -- append the left (resp. right)
  * resampled stream as int16 at 32768 Hz; pure blip-buffer output, no core
  * patching required.
+ *
+ * Optional env: MCORE_PROF=1 -- poor-man's GBA-side profiler. Samples the
+ * ARM core's PC once per emulated frame into 512-byte buckets and prints
+ * `[prof] <pc> <count>` lines at exit; resolve with nm offline. Interpreter
+ * sampling counts INSTRUCTIONS-in-flight, not cycles, so treat it as an
+ * instruction-mix share (ROM-wait-state cost sits on top of it). Used to
+ * find out where 2300x-realtime render time actually goes -- the host
+ * stage profile cannot answer that: the host has a hardware FPU.
  */
 #include <stdio.h>
 #include <stdlib.h>
@@ -30,6 +38,7 @@
 #include <mgba-util/vfs.h>
 #include <mgba/internal/gba/gba.h>
 #include <mgba/internal/gba/video.h>
+#include <mgba/internal/arm/arm.h>
 
 #define SAMPLE_RATE 32768
 
@@ -44,6 +53,22 @@ static int maxabs;
 static int16_t sbuf[0x4000];
 static FILE* pcmDump = NULL;  /* MCORE_PCM:  left-channel int16 stream */
 static FILE* pcmDumpR = NULL; /* MCORE_PCMR: right-channel twin */
+/* MCORE_PROF: PC histogram in 512 B buckets, one range per GBA bus region.
+ * Separate arrays on purpose: a shared (addr & mask) index aliases ROM with
+ * EWRAM/IWRAM (they all have zero bits 22:0), and the first attempt walked
+ * off the end of a single flat array and smashed the heap. */
+static unsigned* g_hist;            /* ROM: 0x08000000 + 16 MB */
+static unsigned g_ramHist[2][512];  /* [0] EWRAM 256 KB, [1] IWRAM 32 KB */
+static unsigned long g_histN, g_histOther;
+static int profPhase2;
+
+static void profSample(unsigned pc) {
+	++g_histN;
+	if (pc - 0x08000000u < 0x01000000u) g_hist[(pc - 0x08000000u) >> 9]++;
+	else if (pc - 0x02000000u < 0x00040000u) g_ramHist[0][(pc - 0x02000000u) >> 9]++;
+	else if (pc - 0x03000000u < 0x00008000u) g_ramHist[1][(pc - 0x03000000u) >> 9]++;
+	else ++g_histOther; /* HLE BIOS, VRAM code, or an illegal fetch */
+}
 
 static void drain(struct mCore* core) {
 	int avail = blip_samples_avail(core->getAudioChannel(core, 0));
@@ -106,6 +131,9 @@ int main(int argc, char** argv) {
 		if (pd && pd[0]) pcmDump = fopen(pd, "wb");
 		const char* pd2 = getenv("MCORE_PCMR");
 		if (pd2 && pd2[0]) pcmDumpR = fopen(pd2, "wb");
+		const char* pf = getenv("MCORE_PROF");
+		if (pf && pf[0]) { g_hist = calloc(32768, sizeof *g_hist);
+			profPhase2 = (pf[0] == '2'); }
 	}
 	int keys = argc > 3 && !strcmp(argv[3], "keys");
 	int quick = argc > 3 && !strcmp(argv[3], "quick");
@@ -166,6 +194,13 @@ int main(int argc, char** argv) {
 			if (f == 135 && !quick) phase = 1; /* START consumed; golden run underway */
 		}
 		core->runFrame(core);
+		/* mask+shift must stay inside the arrays -- see profSample */
+		/* MCORE_PROF=2 restricts sampling to phase 2 (the production
+		 * render): the autotest/golden paths accumulate the correlation
+		 * gate in DOUBLE math per sample, and that instrumentation --
+		 * not the model -- showed up as 31% of the render. */
+		if (g_hist && (!profPhase2 || (phase == 2 && !done)))
+			profSample((unsigned) gba->cpu->gprs[15]);
 
 		if ((f % 600) == 0) {
 			unsigned char* dl = (unsigned char*) gba->memory.wram + 0x3F800;
@@ -226,6 +261,16 @@ int main(int argc, char** argv) {
 	}
 	printf("AUDUMP frames=%lu out=%llu energy=%llu nz=%llu maxabs=%d done=%d\n",
 	       f, framesOut, energy, nz, maxabs, done);
+	if (g_hist) {
+		fprintf(stderr, "[prof] samples=%lu other=%lu\n", g_histN, g_histOther);
+		for (unsigned i = 0; i < 32768; ++i)
+			if (g_hist[i]) fprintf(stderr, "[prof] rom %08x %u\n", 0x08000000u + (i << 9), g_hist[i]);
+		for (int r = 0; r < 2; ++r)
+			for (unsigned i = 0; i < 512; ++i)
+				if (g_ramHist[r][i])
+					fprintf(stderr, "[prof] %s %08x %u\n", r ? "iwram" : "ewram",
+					        (r ? 0x03000000u : 0x02000000u) + (i << 9), g_ramHist[r][i]);
+	}
 	fflush(stdout);
 	fflush(stderr);
 	/* mCore 0.10.5 teardown faults after a mid-run shot on this build;
