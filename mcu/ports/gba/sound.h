@@ -51,5 +51,7 @@ unsigned snd_load_nibbles(const unsigned char *src, unsigned nbytes);
 /* DMA1 chunk IRQ: 64 playback samples reached the FIFO. Called from the
  * crt0 dispatcher. */
 void snd_dma_irq(void);
+void snd_timer0_irq(void);
+void snd_stream_buf(void *p, unsigned bytes);
 
 #endif /* SOUND_H */

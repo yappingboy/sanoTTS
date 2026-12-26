@@ -178,9 +178,17 @@ irq_entry:
 	mov	r8, lr
 	msr	cpsr_c, #0x1F | 0xC0	/* system mode, IRQ+FIQ masked */
 	push	{r0-r3, r12, lr}		/* interrupted scratch, incl. user lr */
-	ldr	r1, =0x04000202		/* REG_IF: 32-bit read latches IF|EIF */
-	ldr	r0, [r1]
-	str	r0, [r1]			/* write-1-clear acknowledged */
+	ldr	r1, =0x04000202		/* REG_IF (mCore halfword map: 0x200 IE,
+	                         * 0x202 IF, 0x204 WAITCNT, 0x208 IME). MUST be
+	                         * halfword: a 32-bit store here is rounded down
+	                         * to 0x200 by GBAStore32, so the latch value
+	                         * lands in IE -- the enable register then
+	                         * oscillates to whatever bit just fired and
+	                         * roughly half of all timer0 IRQs vanish (the
+	                         * progress clock ran at 3.6 kHz, playback
+	                         * stretched 2x, DMA overran the FIFO). */
+	ldrh	r0, [r1]
+	strh	r0, [r1]			/* write-1-clear acknowledged */
 	push	{r0}
 	bl	irq_handler			/* C: void irq_handler(uint32_t) */
 	add	r13, r13, #4		/* discard latch value */

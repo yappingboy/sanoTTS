@@ -65,16 +65,21 @@ blobs:
 
 # Rebuild every object when CFLAGS_EXTRA changes (probe/autotest swaps
 # otherwise silently reuse stale objects -- measured, cost hours).
+# NOTE: the stamp must be a REGULAR prerequisite: as an order-only
+# prerequisite (`| $(CFLAGS_STAMP)`) make ignores its timestamp and a
+# flag change rebuilds NOTHING -- this exact bug silently A/B'd the same
+# ROM against itself once already. The stamp rule also rm's the other
+# stamps, so a returning flag set still rebuilds (fresh file, new name).
 CFLAGS_STAMP = $(BUILD)/.cflags.$(shell printf '%s' '$(CFLAGS_EXTRA)' | cksum | cut -d' ' -f1)
 $(CFLAGS_STAMP): | $(BUILD)
 	@rm -f $(BUILD)/.cflags.* ; touch $@
-build/%.o: ../../src/%.c | $(BUILD) $(CFLAGS_STAMP)
+build/%.o: ../../src/%.c $(CFLAGS_STAMP) | $(BUILD)
 	$(CC) $(CFLAGS) -c $< -o $@
 
-build/%.o: %.c | $(BUILD) $(CFLAGS_STAMP)
+build/%.o: %.c $(CFLAGS_STAMP) | $(BUILD)
 	$(CC) $(CFLAGS) -c $< -o $@
 
-build/%.o: data/%.c | $(BUILD) $(CFLAGS_STAMP)
+build/%.o: data/%.c $(CFLAGS_STAMP) | $(BUILD)
 	$(CC) $(CFLAGS) -c $< -o $@
 
 build/crt0.o: crt0.S | $(BUILD) $(CFLAGS_STAMP)

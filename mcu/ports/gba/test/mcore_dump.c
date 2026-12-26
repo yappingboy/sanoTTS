@@ -1,22 +1,27 @@
-/* audump.c (repo name: test/mcore_dump.c) -- headless mCore oracle for the
- * sanoTTS GBA ROM. Boots the ROM through mGBA's engine (HLE BIOS, exact
- * ARM7TDMI + PPU + audio), drains the sound-A blip buffer for an audio
- * gate, and scrapes the ROM's EWRAM .dbg text windows (0x0203F800) for the
- * verdict protocol.
+/* mcore_dump.c -- headless mCore oracle for the sanoTTS GBA ROM. Boots the
+ * ROM through mGBA's engine (HLE BIOS, exact ARM7TDMI + PPU + audio),
+ * drains the blip buffers for the audio-energy gate, and scrapes the ROM's
+ * EWRAM .dbg text windows (0x0203F800) for the verdict protocol.
  *
- * usage: mcore_dump rom.gba [maxFrames] [keys]
+ * usage: mcore_dump rom.gba [maxFrames] [keys|quick|shot] [shot.bmp ...]
  *   default mode  : autotest ROM; exits when the verdict window says SNTDONE
  *   "keys" mode   : interactive ROM; scripts D-pad/START/SELECT through the
  *                   menu -- RIGHT, LEFT, START (golden gate run), then
  *                   SELECT (production run) and confirms audio streaming.
+ *   "quick" mode  : shipped ROM, press R -> baked-audio playback, exit on
+ *                   QUICKDONE. One-minute end-to-end audio-chain proof.
+ *   "shot" mode   : run to frame N and dump a 2x BMP of the video buffer.
  *
  * Key injection: mGBA exposes the keypad via GBA.keysActive (set bits =
  * pressed; REG_KEYINPUT is read as 0x3FF ^ keysActive in io.c). With no
  * keyCallback registered the value is used verbatim, so the harness writes
  * it directly. Bit map: A=0 B=1 Select=2 Start=3 Right=4 Left=5 Up=6 Down=7.
+ *
+ * Optional env: MCORE_PCM / MCORE_PCMR -- append the left (resp. right)
+ * resampled stream as int16 at 32768 Hz; pure blip-buffer output, no core
+ * patching required.
  */
 #include <stdio.h>
-#include <mgba/internal/gba/video.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
@@ -24,16 +29,12 @@
 #include <mgba/core/blip_buf.h>
 #include <mgba-util/vfs.h>
 #include <mgba/internal/gba/gba.h>
-#include <mgba/internal/gba/audio.h>
-#include <mgba/internal/gba/io.h>
-#include <mgba/internal/arm/arm.h>
+#include <mgba/internal/gba/video.h>
 
 #define SAMPLE_RATE 32768
 
-#define K_A      0x001
-#define K_B      0x002
-#define K_SELECT 0x004
 #define K_R      0x100
+#define K_SELECT 0x004
 #define K_START  0x008
 #define K_RIGHT  0x010
 #define K_LEFT   0x020
@@ -41,7 +42,8 @@
 static unsigned long long energy, nz, framesOut;
 static int maxabs;
 static int16_t sbuf[0x4000];
-static FILE* pcmDump = NULL; /* MCORE_PCM env: append left-channel int16 stream */
+static FILE* pcmDump = NULL;  /* MCORE_PCM:  left-channel int16 stream */
+static FILE* pcmDumpR = NULL; /* MCORE_PCMR: right-channel twin */
 
 static void drain(struct mCore* core) {
 	int avail = blip_samples_avail(core->getAudioChannel(core, 0));
@@ -52,6 +54,7 @@ static void drain(struct mCore* core) {
 		for (int i = 0; i < produced; ++i) {
 			int v = sbuf[i * 2];
 			if (pcmDump) { int16_t s = (int16_t)v; fwrite(&s, 2, 1, pcmDump); }
+			if (pcmDumpR) { int16_t s = sbuf[i * 2 + 1]; fwrite(&s, 2, 1, pcmDumpR); }
 			int a = v < 0 ? -v : v;
 			if (a > maxabs) maxabs = a;
 			if (v) ++nz;
@@ -62,26 +65,56 @@ static void drain(struct mCore* core) {
 	}
 }
 
+static void writeShot(struct mCore* core, const uint32_t* vbuf, const char* path) {
+	FILE* fp = fopen(path, "wb");
+	if (!fp) return;
+	/* 2x-nearest 24-bit BMP (no deps): header + bottom-up BGR rows */
+	int W = 480, H = 160, pitch = W * 3;
+	unsigned char hdr[54]; memset(hdr, 0, 54);
+	hdr[0]='B'; hdr[1]='M';
+	unsigned sz = 54 + (unsigned)pitch * H;
+	hdr[2]=sz; hdr[3]=sz>>8; hdr[4]=sz>>16; hdr[5]=sz>>24;
+	hdr[10]=54; hdr[14]=40;
+	hdr[18]=W; hdr[19]=W>>8; hdr[20]=W>>16; hdr[21]=W>>24;
+	hdr[22]=H; hdr[23]=H>>8; hdr[24]=H>>16; hdr[25]=H>>24;
+	hdr[26]=1; hdr[28]=24;
+	fwrite(hdr, 1, 54, fp);
+	for (int y = 159; y >= 0; --y) {
+		unsigned char row[480*3];
+		for (int x = 0; x < 240; ++x) {
+			uint16_t c = (uint16_t) vbuf[y * 240 + x];
+			unsigned char b = (unsigned char)(((c >> 10) & 31) << 3);
+			unsigned char g = (unsigned char)(((c >> 5) & 31) << 3);
+			unsigned char r = (unsigned char)(((c) & 31) << 3);
+			row[x*6+0]=r; row[x*6+1]=g; row[x*6+2]=b;
+			row[x*6+3]=r; row[x*6+4]=g; row[x*6+5]=b;
+		}
+		fwrite(row, 1, pitch, fp);
+	}
+	fclose(fp);
+	fprintf(stderr, "[shot] wrote %s\n", path);
+}
+
 int main(int argc, char** argv) {
 	if (argc < 2) {
-		fprintf(stderr, "usage: %s rom.gba [frames] [keys]\n", argv[0]);
+		fprintf(stderr, "usage: %s rom.gba [frames] [keys|quick|shot]\n", argv[0]);
 		return 2;
 	}
 	unsigned long maxFrames = argc > 2 ? strtoul(argv[2], 0, 10) : 900;
 	{
 		const char* pd = getenv("MCORE_PCM");
 		if (pd && pd[0]) pcmDump = fopen(pd, "wb");
+		const char* pd2 = getenv("MCORE_PCMR");
+		if (pd2 && pd2[0]) pcmDumpR = fopen(pd2, "wb");
 	}
 	int keys = argc > 3 && !strcmp(argv[3], "keys");
-	/* "quick" mode: shipped ROM, press R -> baked-audio playback,
-	 * exit on QUICKDONE. One-minute end-to-end audio-chain proof. */
 	int quick = argc > 3 && !strcmp(argv[3], "quick");
 	if (quick) keys = 1;
-	const char* shot = NULL;
-	unsigned long shotFrame = 300;
-	if (argc > 3 && !strcmp(argv[3], "keys") && argc > 4) { shot = argv[4]; shotFrame = ~0ul; }
 	/* keys mode extra: `keys <bmp> <midframe> <midshot.bmp>` writes a
 	 * screenshot mid-run without disturbing the state machine */
+	const char* shot = NULL;
+	unsigned long shotFrame = ~0ul;
+	if (argc > 3 && !strcmp(argv[3], "keys") && argc > 4) { shot = argv[4]; shotFrame = ~0ul; }
 	const char* midPath = NULL;
 	unsigned long midFrame = ~0ul;
 	if (argc > 3 && !strcmp(argv[3], "keys") && argc > 6) {
@@ -99,6 +132,7 @@ int main(int argc, char** argv) {
 	struct mCore* core = mCoreFindVF(rom);
 	if (!core) { fprintf(stderr, "not a recognized ROM\n"); return 2; }
 	mCoreInitConfig(core, NULL);
+	core->opts.useBios = 0; /* HLE boot: no firmware present; sane header not required */
 	core->init(core);
 
 	static uint32_t vbuf[241 * 161];
@@ -133,47 +167,12 @@ int main(int argc, char** argv) {
 		}
 		core->runFrame(core);
 
-		/* MCORE_AUD=<path>: FIFO ground truth. Per frame with movement:
-		 * f32 fW32 fR32 then (fW - lastFW) entry low bytes (DMA pushes).
-		 * Entries are the cccc words the ROM wrote: byte-exact view of
-		 * what the DAC receives, immune to mixer resampling. */
-		{
-			static FILE* aud = NULL;
-			static int lastFW = -1, lastFR = -1;
-			if (!aud && getenv("MCORE_AUD")) {
-				aud = fopen(getenv("MCORE_AUD"), "wb");
-				lastFW = gba->audio.chA.fifoWrite;
-				lastFR = gba->audio.chA.fifoRead;
-			}
-			if (aud) {
-				int fw = gba->audio.chA.fifoWrite, fr = gba->audio.chA.fifoRead;
-				if (fw != lastFW || fr != lastFR) {
-					int n = (fw - lastFW) & 15;
-					unsigned hdr[5] = { f, (unsigned)fw, (unsigned)fr,
-					                    (unsigned)((fw - lastFW) & 15), 0 };
-					hdr[4] = 0;
-					fwrite(hdr, 4, 5, aud);
-					for (int i = 1; i <= n; ++i) {
-						uint32_t e = gba->audio.chA.fifo[(lastFW + i) & 15];
-						fwrite(&e, 4, 1, aud);
-					}
-				}
-				lastFW = fw;
-				lastFR = fr;
-			}
-		}
-
 		if ((f % 600) == 0) {
-			{
-				unsigned char* dl = (unsigned char*) gba->memory.wram + 0x3F800;
-				const uint16_t* io16 = (const uint16_t*) gba->memory.io;
-				if (dl[1500] || io16[0x0BA/2])
-					fprintf(stderr, "[live600] f=%lu %.40s | DMA1 SAD=%08x LEN=%04x CNT=%04x TIM0CNT=%04x\n",
-					        f, dl + 1500, io16[0x0B0/2] | (io16[0x0B2/2] << 16),
-					        io16[0x0B4/2] | (io16[0x0B6/2] << 16), io16[0x0BA/2], io16[0x082/2]);
-			}
+			unsigned char* dl = (unsigned char*) gba->memory.wram + 0x3F800;
+			if (dl[1500])
+				fprintf(stderr, "[live600] f=%lu %.40s\n", f, dl + 1500);
 			char mm[1501];
-			memcpy(mm, (uint8_t*) gba->memory.wram + 0x3F800, 1500);
+			memcpy(mm, dl, 1500);
 			mm[1500] = 0;
 			if (mm[0]) {
 				fprintf(stderr, "[gba] %s\n", mm);
@@ -207,79 +206,8 @@ int main(int argc, char** argv) {
 			shot = midPath; shotFrame = f; midPend = 1;
 		}
 		if (shot && f >= shotFrame) { /* >=: the doneShot handoff lands one frame before this check */
-			struct GBA* gv = (struct GBA*) core->board;
-			FILE* fp = fopen(shot, "wb");
-			if (fp) {
-				/* 2x-nearest 24-bit BMP (no deps): header + bottom-up BGR rows */
-				int W = 480, H = 160, pitch = W * 3;
-				unsigned char hdr[54]; memset(hdr, 0, 54);
-				hdr[0]='B'; hdr[1]='M';
-				unsigned sz = 54 + (unsigned)pitch * H;
-				hdr[2]=sz; hdr[3]=sz>>8; hdr[4]=sz>>16; hdr[5]=sz>>24;
-				hdr[10]=54; hdr[14]=40;
-				hdr[18]=W; hdr[19]=W>>8; hdr[20]=W>>16; hdr[21]=W>>24;
-				hdr[22]=H; hdr[23]=H>>8; hdr[24]=H>>16; hdr[25]=H>>24;
-				hdr[26]=1; hdr[28]=24;
-				fwrite(hdr, 1, 54, fp);
-				for (int y = 159; y >= 0; --y) {
-					unsigned char row[480*3];
-					for (int x = 0; x < 240; ++x) {
-						uint16_t c = (uint16_t) vbuf[y * 240 + x];
-						unsigned char b = (unsigned char)(((c >> 10) & 31) << 3);
-						unsigned char g = (unsigned char)(((c >> 5) & 31) << 3);
-						unsigned char r = (unsigned char)(((c) & 31) << 3);
-						row[x*6+0]=r; row[x*6+1]=g; row[x*6+2]=b;
-						row[x*6+3]=r; row[x*6+4]=g; row[x*6+5]=b;
-					}
-					fwrite(row, 1, pitch, fp);
-				}
-				fclose(fp);
-				{
-					int nz = 0; uint32_t first = 0;
-					for (int i = 0; i < 240 * 160; ++i)
-						if (vbuf[i]) { if (!nz) first = vbuf[i]; ++nz; }
-					fprintf(stderr, "[vbuf] nonzero=%d first=%08x row0=%08x %08x\n",
-						nz, first, vbuf[0], vbuf[1]);
-				}
-{
-					int hist[6]; uint32_t uniq[6]; int un = 0;
-					for (int i = 0; i < 240*160; ++i) {
-						uint32_t v = (uint32_t) vbuf[i];
-						int found = 0;
-						for (int u = 0; u < un; ++u) if (uniq[u] == v) { ++hist[u]; found = 1; break; }
-						if (!found && un < 6) { uniq[un] = v; hist[un] = 1; ++un; }
-					}
-					{
-						unsigned long w0=0,w1=0;
-						for (int x=0;x<240;++x){ if(vbuf[0*240+x]!=0xFC000000u) ++w0; if(vbuf[16*240+x]!=0xFC000000u) ++w1; }
-						fprintf(stderr, "\n[row0 ink=%lu row16 ink=%lu] r0:", w0, w1);
-						for (int x=0;x<16;++x) fprintf(stderr, " %08x", (uint32_t)vbuf[x]);
-						fprintf(stderr, "\n[r16]");
-						for (int x=0;x<16;++x) fprintf(stderr, " %08x", (uint32_t)vbuf[16*240+x]);
-						fprintf(stderr, "\n");
-					}
-					{ uint16_t* pl = gv->video.palette;
-						fprintf(stderr, "[pal-live] %04x %04x %04x | vbuf[240*4]=%08x\n",
-							pl[0], pl[1], pl[2], vbuf[240*4]); }
-					fprintf(stderr, "[hist]");
-					for (int u = 0; u < un; ++u) fprintf(stderr, " %08x:%d", uniq[u], hist[u]);
-					fprintf(stderr, "\n");
-					uint16_t* vr2 = gv->video.vram;
-					fprintf(stderr, "[tile115] ");
-					for (int i = 0; i < 32; ++i) fprintf(stderr, "%02x", ((uint8_t*)vr2)[115*32+i]);
-					fprintf(stderr, "\n");
-				}
-				fprintf(stderr, "[shot] wrote %s @f=%lu\n", shot, f);
-				fprintf(stderr, "[io] DISPCNT=%04x BG0CNT=%04x\n",
-					gv->memory.io[REG_DISPCNT >> 1], gv->memory.io[REG_BG0CNT >> 1]);
-fprintf(stderr, "[pal] %04x %04x %04x\n", gv->video.palette[0],
-					gv->video.palette[1], gv->video.palette[2]);
-				uint16_t* vr = gv->video.vram;
-				fprintf(stderr, "[map] %04x %04x %04x | [tile0] %04x %04x | [tile1] %04x %04x\n",
-					vr[0x4000/2], vr[0x4000/2+1], vr[0x4000/2+2],
-					vr[0], vr[1], vr[0x20/2], vr[0x20/2+1]);
-				done = 1;
-			}
+			writeShot(core, vbuf, shot);
+			if (!midPend) done = 1;
 		}
 		if (midPend) { /* mid-run shot done: restore and keep walking */
 			shot = shotSave; shotFrame = sfSave; done = 0; midPend = 0;
@@ -302,5 +230,5 @@ fprintf(stderr, "[pal] %04x %04x %04x\n", gv->video.palette[0],
 	fflush(stderr);
 	/* mCore 0.10.5 teardown faults after a mid-run shot on this build;
 	 * nothing here needs destructors -- the OS reclaims the lot. */
-	_exit(done == 1 || done == 2 ? 0 : 1);
+	_exit(done == 1 || done == 2 || done == 4 ? 0 : 1);
 }
