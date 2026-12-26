@@ -44,14 +44,15 @@
  *
  * Pipeline:
  *   render:  float s16 @24k --[x2 gain]--> FIR [1,2,1]/4 (exact 3:1)
- *            --> pcm byte --> 4-bit mu-law nibble --> cart SRAM (0x0E000000)
- *   play:    nibbles expanded (DEC) into one contiguous EWRAM stream
+ *            --> pcm byte (s16 FIR >> 8) --> IMA-ADPCM 4-bit code --> cart SRAM (0x0E000000)
+ *   play:    codes decoded (ima4, in stream order) into one contiguous EWRAM stream
  *            (arena loaned; consecutive x4 default / cccc in HW mode),
  *            DMA1 armed once (FIFO mode, 32-bit, repeat, no IRQ),
  *            timer0 = TM_RELOAD paces staging + completion by ticks.
  */
 #include "gba.h"
 #include "sound.h"
+#include "ima4.h"
 #include <string.h>
 
 #define PB_SRAM   ((volatile unsigned char *)0x0E000000) /* 32 KiB, autodefect */
@@ -134,25 +135,16 @@ static volatile unsigned snd_consumed_v; /* samples played since boot      */
  * autodefects on first access, so the emulator path never depends on it. */
 __attribute__((used)) const char snd_sram_hint[] = "SRAM PASSWORD";
 
-/* 4-bit mu-law decode: pcm byte per nibble (0..7 = +, 8..15 = -) */
-static const unsigned char DEC[16] = {
-	0x80, 0x86, 0x8C, 0x98, 0xAC, 0xC8, 0xE4, 0xFE,
-	0x80, 0x7A, 0x74, 0x68, 0x54, 0x38, 0x1C, 0x02,
-};
-/* pcm byte -> nibble, built at init from DEC (nearest center) */
-static unsigned char ENC[256];
-
-static void enc_init(void) {
-	for (int lvl = 0; lvl < 256; lvl++) {
-		int best = 0, be = 0x7FFFFFFF;
-		for (int n = 0; n < 16; n++) {
-			int d = DEC[n] - lvl;
-			if (d < 0) d = -d;
-			if (d < be) { be = d; best = n; }
-		}
-		ENC[lvl] = (unsigned char)best;
-	}
-}
+/* Production SRAM codec: IMA 4-bit ADPCM (see ima4.h for the choice).
+ * Storage is unchanged -- two codes per SRAM byte, 8.2 s cap -- but the
+ * codes are step-adaptive instead of level-quantized: 23.6 dB SNR vs
+ * 13.8 dB measured on the fixture FIR stream (tools/codec_snr_study.py),
+ * which is the difference between "clipped" and "clear" on loud speech.
+ * Encoder state advances at render time; decoder state walks the code
+ * stream in order at staging time (always monotonic from 0 -- both the
+ * stream path and the ping-pong fallback stage sequentially). */
+static ima4_state g_ima_enc;
+static ima4_state g_ima_dec;
 
 __attribute__((section(".iwram")))
 void snd_dma_irq(void) {
@@ -206,7 +198,8 @@ static void arm_half(int h) {
 }
 
 void snd_init(void) {
-	enc_init();
+	g_ima_enc.pred = 0; g_ima_enc.idx = 0;
+	g_ima_dec.pred = 0; g_ima_dec.idx = 0;
 	/* SOUNDBIAS 0x8200 = BIOS default (bit9 fast-amp ON, initial code
 	 * 0x200). Writing 0x0600 -- as this file used to -- zeroes bits
 	 * 15:14, and mCore DERIVES ITS ENTIRE DAC RING FROM THEM:
@@ -243,6 +236,8 @@ void snd_render_reset(void) {
 	pb_ovf = 0;
 	rn_cnt = 0;
 	r0 = r1 = r2 = 0;
+	g_ima_enc.pred = 0;
+	g_ima_enc.idx = 0;
 }
 
 int snd_overflow(void) { return pb_ovf; }
@@ -272,7 +267,7 @@ void snd_render_write(const float *in, int n) {
 			 * clamps the missing left tap. */
 			int left = (g == 1) ? r1 : r0;
 			short y = (short)((left + 2 * (int)r1 + (int)r2 + 2) >> 2);
-			pb_put_nib(ENC[(unsigned)((y >> 8) + 128)]);
+			pb_put_nib(ima4_encode(&g_ima_enc, (int32_t)y));
 		}
 	}
 }
@@ -292,14 +287,19 @@ void snd_render_write(const float *in, int n) {
  * `int8_t samples[]` (internal/gba/audio.h:39) -- feeding offset-binary
  * bytes folds every above-center sample into negative territory (x ->
  * x-256 for x>=128), which is exactly the corr~0.10 garbage mGBA
- * reported on-device; the mu-law render stays offset-binary in SRAM and
- * converts here. GBATEK's FIFO is signed PCM too (00h-7Fh positive,
- * 80h-FFh negative), so the same conversion serves hardware.
+ * reported on-device; the old mu-law codec kept offset-binary nibbles
+ * in SRAM and converted here. GBATEK's FIFO is signed PCM too (00h-7Fh
+ * positive, 80h-FFh negative), so the same byte domain serves hardware.
+ * (The IMA-ADPCM codec decodes straight into this signed domain.)
  * The packing that is definitively WRONG everywhere: int16-valued
  * words (truncate to (c-128)<<6 mod 256: full-energy noise -- the
  * spk6/spk7 fingerprint of 2809 distinct dump levels). */
 __attribute__((section(".iwram")))
 static void expand_nibs(unsigned i0, unsigned n, unsigned *dst) {
+	/* Codes are ADPCM deltas: the decode state must advance one code at
+	 * a time, in stream order, from index 0 (snd_play_all resets it).
+	 * Positions past pb_wp are stream padding: silence WITHOUT a state
+	 * step -- they were never encoded. */
 #ifdef SNT_GBA_HW_MODE
 	for (unsigned i = 0; i < n; i++) {
 		unsigned k = i0 + i;
@@ -307,7 +307,8 @@ static void expand_nibs(unsigned i0, unsigned n, unsigned *dst) {
 		if (k < pb_wp) {
 			unsigned b = PB_SRAM[k >> 1];
 			unsigned nib = (k & 1) ? (b >> 4) : (b & 0xF);
-			c = (unsigned)(DEC[nib] - 0x80) & 0xFF;
+			ima4_decode_step(&g_ima_dec, nib);
+			c = ima4_byte(&g_ima_dec);
 		}
 		dst[i] = c * 0x01010101u;
 	}
@@ -321,7 +322,8 @@ static void expand_nibs(unsigned i0, unsigned n, unsigned *dst) {
 			if (k < pb_wp) {
 				unsigned b = PB_SRAM[k >> 1];
 				unsigned nib = (k & 1) ? (b >> 4) : (b & 0xF);
-				c = (unsigned)(DEC[nib] - 0x80) & 0xFF;
+				ima4_decode_step(&g_ima_dec, nib);
+				c = ima4_byte(&g_ima_dec);
 			}
 			word |= c << (8u * j);
 		}
@@ -335,8 +337,10 @@ static void expand_nibs(unsigned i0, unsigned n, unsigned *dst) {
 void (*snd_play_hook)(unsigned done, unsigned total);
 
 /* PCM8 quick-play path: pre-quantization signed bytes stream straight
- * to the FIFO -- the mu-law codec (16 levels, ~14 dB SNR on the baked
- * row -- measured by tools/gba_bake_quick_pcm.py) is skipped entirely.
+ * to the FIFO -- the production codec is skipped (~14 dB was the old
+ * mu-law, ~23.6 dB is IMA; linear 8-bit beats both, and only the baked
+ * path has ROM capacity to carry it -- measured by
+ * tools/gba_bake_quick_pcm.py and tools/codec_snr_study.py).
  * Emulator transport: the array (4-aligned, 16 zero bytes padded) IS
  * the little-endian word stream, so DMA sources it from ROM XIP -- no
  * staging, no SRAM. HW transport expands to cccc in the stream buffer
@@ -389,6 +393,7 @@ void snd_play_all(void) {
 	if (pcm_n) { snd_play_pcm(); return; }
 	unsigned nibs = pb_wp;
 	if (!nibs) return;
+	g_ima_dec.pred = 0; g_ima_dec.idx = 0; /* staging walks codes from 0 */
 	REG_TM0CNT_H = TM_ENABLE | TM_PRESC_1 | TM_IRQ; /* progress clock ON */
 
 	/* --- contiguous stream: DMA armed once, never re-armed --- */
@@ -506,15 +511,18 @@ void snd_stream_buf(void *p, unsigned bytes) {
 
 #ifdef SNT_GBA_PROBE
 volatile unsigned pump_direct;
-extern unsigned char probe_pat[512];
 /* Must be called AFTER REG_IME=1: snd_play_all busy-waits on IRQs. */
 void snd_probe_run(void) {
-	/* 2.5 s staircase: all 16 DEC levels, 200 samples each = 40.96 Hz
-	 * fundamental at 8192 Hz. Dump cycle time distinguishes every
-	 * competing drain-clock hypothesis (2x/4x/8x stretch, 2.62x). */
+	/* 2.5 s staircase: the old mu-law DEC levels as PCM8, 200 samples
+	 * each = 40.96 Hz fundamental at 8192 Hz. Dump cycle time
+	 * distinguishes every competing drain-clock hypothesis (2x/4x/8x
+	 * stretch, 2.62x). PCM8 so the codec cannot color the probe. */
+	static const signed char LVL[16] = { 0, 6, 12, 24, 44, 72, 100, 126,
+	                                     0, -6, -12, -24, -44, -72, -100, -126 };
+	static unsigned char stair[16u * 200u + 16u] __attribute__((aligned(4)));
 	for (unsigned k = 0; k < 16u * 200u; k++)
-		pb_put_nib(ENC[DEC[(k / 200u) & 15u]]);
+		stair[k] = (unsigned char)(unsigned char)LVL[(k / 200u) & 15u];
+	snd_load_pcm(stair, 16u * 200u);
 	snd_play_all();
-	snd_render_reset();
 }
 #endif

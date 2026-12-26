@@ -114,7 +114,7 @@ mirror, verified by a FIFO-level ring dump. Build
 | ROM 0x08000000 | code LMA, weights (`model_q8.bin`, `front_q8.bin`), golden fixtures |
 | IWRAM 32 KB | vectors@0x03000000, kernels + softfloat (`.iwram`), ping-pong FIFO fallback buffers (2x10 KB `.bss`), stacks |
 | EWRAM 256 KB | 170 KB runtime arena (loaned as the FIFO stream buffer during playback) + ~85.5 KB nano statics + 2 KB `.dbg` page |
-| SRAM 0x0E000000 32 KB | rendered utterance, 4-bit mu-law nibbles (8.2 s cap) |
+| SRAM 0x0E000000 32 KB | rendered utterance, 4-bit IMA-ADPCM codes (8.2 s cap) |
 
 The linker script parks the runtime's file-scope statics into `.ewram`
 (placed **before** `.bss`; crt0 zero-fills it with a second loop). Vectors
@@ -132,7 +132,7 @@ The port therefore renders the whole utterance first and then plays it:
 
 ```
 synth (24 kHz float) -> gain x2 -> FIR [1,2,1]/4 decimate to 8 kHz
-    -> 4-bit mu-law nibbles -> cart SRAM @ 0x0E000000   (render, minutes)
+    -> 4-bit IMA-ADPCM codes -> cart SRAM @ 0x0E000000  (render, minutes)
 
 playback: nibbles -> DEC expand -> contiguous EWRAM stream (arena loaned
     while playing), staged ~10 K samples ahead of the pop clock,
@@ -343,14 +343,18 @@ true, verified against the mGBA 0.10.5 core via framebuffer capture:
   SRAM buffer needs a real save map:
   mCore auto-defects 32 KiB SRAM on first access, and the ROM carries an
   `SRAM PASSWORD` string because flash carts string-scan for exactly that.
-- **4-bit audio (production path only)**: 8 kHz companded mu-law
-  nibbles -- 13.8 dB SNR on baked speech (measured, see quick play).
+- **4-bit audio (production path only)**: 8 kHz **IMA 4-bit ADPCM**
+  (`ima4.h`, 23.4-24.2 dB SNR on the fixture rows -- measured by
+  `tools/codec_snr_study.py`, pinned by the host test
+  `tools/ima_roundtrip_test.c`). The previous codec, 4-bit mu-law,
+  measured 13.8-14.1 dB and its step-edge distortion on loud samples is
+  exactly what listeners called "clipped" (while the production float
+  never clips: peak probe shows 0.85 FS after gain, `0.000%` clamp
+  rate -- see `mcu/test/nano_prod_peak_main.c`). Hardware ADPCM was
+  NOT used: the GBA decoder's `>>7` force-shift bug is a DC-drift saga.
   Quick play is PCM8 from ROM; production stays 4-bit because 8-bit
-  would halve the 8.2 s utterance budget in the 32 KiB save. A 4-bit
-  ADPCM (software encode/decode, no hardware ADPCM -- its `>>7` drift
-  bug is a separate saga) is the upgrade path if production quality
-  ever matters more than length. 16-bit would sound better and cannot
-  fit 8 s of utterance in 32 KiB. GBA-class, labeled.
+  would halve the 8.2 s utterance budget in the 32 KiB save. 16-bit
+  would sound better and cannot fit 8 s in 32 KiB. GBA-class, labeled.
 - The autotest ROM (`-DSNT_GBA_AUTOTEST`) is 1 MB and runs row 0 only --
   sized for CI wall-clock.
 - `SOUNDBIAS`/`SOUNDCNT_H` readback quirks in mGBA 0.10.5 are ignored by the

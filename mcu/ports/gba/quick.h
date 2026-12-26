@@ -13,11 +13,11 @@
 
 extern const unsigned char quick_nibbles[QUICK_NIB_BYTES];
 
-/* The same utterance PRE mu-law quantization: 8-bit signed FIFO bytes,
+/* The same utterance PRE quantization: 8-bit signed FIFO bytes,
  * DMA-streamable from ROM XIP as-is (16 silence bytes appended). The
- * nibble path costs ~14 dB of SNR on this content (measured by the
- * bake tool) -- audible codec crunch. PCM8 quick play skips ENC/DEC:
- * 16 steps vs 255. */
+ * production codec (now IMA-ADPCM at ~23.6 dB on this content; the old
+ * mu-law managed 13.8 -- both measured by tools/codec_snr_study.py)
+ * still costs audible resolution the ROM does not need to pay. */
 #define QUICK_PCM_SAMPLES 35328u
 #define QUICK_PCM_BYTES   (QUICK_PCM_SAMPLES + 16u)
 
